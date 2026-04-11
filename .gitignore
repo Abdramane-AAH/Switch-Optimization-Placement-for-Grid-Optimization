@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.env
+dist/
+build/
+
+# Julia
+*.jl.cov
+*.jl.mem
+Manifest.toml
+
+# Éditeurs
+.vscode/
+.idea/
+*.DS_Store
