@@ -1,0 +1,6 @@
+"""
+Définition des structures de données fondamentales pour le graphe réduit.
+"""
+
+# struct SuperNode ...
+# struct ReducedEdge ...
