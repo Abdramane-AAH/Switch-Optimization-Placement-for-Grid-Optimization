@@ -1,0 +1,7 @@
+# config.yaml
+#
+# Central configuration file for the Python pipeline.
+# All parameters that may vary between runs (network type, simulation settings,
+# budget constraints, random seeds) are defined here to avoid hardcoding
+# values in source files. Modify this file to switch between IEEE networks
+# or adjust Monte Carlo simulation parameters.
