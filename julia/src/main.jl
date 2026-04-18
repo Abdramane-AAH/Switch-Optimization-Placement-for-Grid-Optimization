@@ -1,0 +1,1 @@
+# Étape 4 : Point d'entrée et exécution globale
