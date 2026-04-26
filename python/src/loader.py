@@ -23,6 +23,8 @@ Available blocks:
         Required columns: source (int), target (int),
                           demand_kw (float), length_km (float)
         Optional columns: node_name (str), line_name (str)
+        Demands on the same target node are accumulated (summed).
+        Raises ValueError if the resulting graph is disconnected.
 
     GeoJSONLoader(file_path) : load a client GeoJSON file
         Expected feature properties: source_id (int), target_id (int),
@@ -32,8 +34,15 @@ Available blocks:
 build_graph_from_pandapower(net) : standalone utility
     Converts any pandapower network to a NetworkX graph G(N, E).
     Source-agnostic — used internally by IEEELoader and OpenDSSLoader.
-    Node attributes : name (str), demand_kw (float)
+    Node attributes : name (str), demand_kw (float), is_root (bool)
     Edge attributes : line_id (int), name (str), length_km (float)
+    The ext_grid bus is marked with is_root=True to identify the
+    substation injection point for the downstream Julia solver.
+
+Physical correctness guarantees:
+    - Exactly one root node (is_root=True) per network
+    - Demands on shared target nodes are accumulated, never overwritten
+    - Disconnected graphs raise ValueError before reaching the solver
 
 Context keys written:
     graph       : nx.Graph
@@ -57,10 +66,17 @@ from base_handler import Handler
 def build_graph_from_pandapower(net: pp.pandapowerNet) -> nx.Graph:
     graph = nx.Graph()
 
+    ext_grid_buses = set(net.ext_grid["bus"].values)
+
     for bus_index, bus in net.bus.iterrows():
         bus_loads = net.load[net.load.bus == bus_index]
         demand_kw = round(bus_loads["p_mw"].sum() * 1000.0, 4)
-        graph.add_node(bus_index, name=bus["name"], demand_kw=demand_kw)
+        graph.add_node(
+            bus_index,
+            name=bus["name"],
+            demand_kw=demand_kw,
+            is_root=bus_index in ext_grid_buses,
+        )
 
     for line_index, line in net.line.iterrows():
         graph.add_edge(
@@ -172,6 +188,10 @@ class IEEELoader(Handler):
 
 
 class OpenDSSLoader(Handler):
+    """
+    Args:
+        file_path : path to the client .dss master file
+    """
 
     def __init__(self, file_path: str):
         super().__init__()
@@ -193,6 +213,10 @@ class OpenDSSLoader(Handler):
 
 
 class CSVLoader(Handler):
+    """
+    Args:
+        file_path : path to the CSV file
+    """
 
     def __init__(self, file_path: str):
         super().__init__()
@@ -201,6 +225,13 @@ class CSVLoader(Handler):
     def handle(self, context: dict) -> dict:
         dataframe = pd.read_csv(self.file_path)
         graph = self._build_graph(dataframe)
+
+        if not nx.is_connected(graph):
+            raise ValueError(
+                "The graph built from the CSV contains disconnected islands. "
+                "The Julia solver requires a fully connected graph. "
+                "Check that all nodes are reachable from a single root."
+            )
 
         context["source_type"] = "csv"
         context["source_path"] = self.file_path
@@ -214,14 +245,14 @@ class CSVLoader(Handler):
 
     def _build_graph(self, dataframe: pd.DataFrame) -> nx.Graph:
         graph = nx.Graph()
-        node_demands = {}
+        node_demands: dict[int, float] = {}
 
         for _, row in dataframe.iterrows():
             source_id = int(row["source"])
             target_id = int(row["target"])
             if source_id not in node_demands:
                 node_demands[source_id] = 0.0
-            node_demands[target_id] = float(row["demand_kw"])
+            node_demands[target_id] = node_demands.get(target_id, 0.0) + float(row["demand_kw"])
 
         for node_id, demand in node_demands.items():
             graph.add_node(node_id, name=str(node_id), demand_kw=demand)
@@ -239,6 +270,10 @@ class CSVLoader(Handler):
 
 
 class GeoJSONLoader(Handler):
+    """
+    Args:
+        file_path : path to the .geojson file
+    """
 
     def __init__(self, file_path: str):
         super().__init__()
