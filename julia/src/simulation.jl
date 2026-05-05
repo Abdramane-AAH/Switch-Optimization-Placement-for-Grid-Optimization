@@ -1,3 +1,5 @@
+# utiliser les scénarios d'abder
+
 using Random
 
 # Structure pour un scénario
