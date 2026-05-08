@@ -1,168 +1,122 @@
-# model_IMN.jl
 using JuMP, Gurobi
 
 function build_master_problem(data::GridData)
     model = Model(() -> Gurobi.Optimizer(GRB_ENV))
-    
     set_optimizer_attribute(model, "OutputFlag", 0)
 
-    N = length(data.nodes)
-    E = length(data.edges)
+    N, E = length(data.nodes), length(data.edges)
+    bat_c = [i for i in 1:N if data.nodes[i].has_bat_candidate]
+    gen_c = [i for i in 1:N if data.nodes[i].has_gen_candidate]
+    pv_c  = [i for i in 1:N if data.nodes[i].has_pv_candidate]
+    sw_c  = [e for e in 1:E if data.edges[e].has_switch_candidate]
 
-    bat_candidates = [i for i in 1:N if data.nodes[i].has_bat_candidate]
-    gen_candidates = [i for i in 1:N if data.nodes[i].has_gen_candidate]
-
-    # --- VARIABLES DE PREMIER STADE ---
-    @variable(model, x_R_bat[bat_candidates] >= 0)
-    @variable(model, x_R_gen[gen_candidates] >= 0)
-
-    # Relaxées en continu [0,1] pour compatibilité Benders
-    @variable(model, 0.0 <= x_H[1:E]  <= 1.0)
-    @variable(model, 0.0 <= x_SW[1:E] <= 1.0)
-
+    @variable(model, x_bat_kW[bat_c] >= 0)
+    @variable(model, x_bat_kWh[bat_c] >= 0)
+    @variable(model, x_gen_kW[gen_c] >= 0)
+    @variable(model, x_pv_kW[pv_c] >= 0)
+    
+    # Rétablissement des variables binaires (Premier stade)
+    @variable(model, x_H[1:E], Bin)
+    @variable(model, x_SW[sw_c], Bin)
     @variable(model, theta >= 0)
 
-    # --- FONCTION OBJECTIF (éq. 30a) ---
-    @objective(model, Min, theta)
+    # 1. On définit la somme des investissements (CAPEX)
+    # L'ajout de init=0.0 permet de gérer les cas où bat_c, gen_c ou sw_c sont vides
+    invest_R = sum(data.cost_bat_kW * x_bat_kW[i] + data.cost_bat_kWh * x_bat_kWh[i] for i in bat_c; init=0.0) +
+               sum(data.cost_gen_kW * x_gen_kW[i] for i in gen_c; init=0.0) +
+               sum(data.cost_switch * x_SW[e] for e in sw_c; init=0.0) +
+               sum(data.cost_harden_km * data.edges[e].length_km * x_H[e] for e in 1:E; init=0.0)
 
-    # --- CONTRAINTES DE BUDGET (éq. 30b) ---
-    @constraint(model, budget_resources,
-        sum(data.cost_unit_R[i] * x_R_bat[i] for i in bat_candidates; init=0.0) +
-        sum(data.cost_unit_R[i] * x_R_gen[i] for i in gen_candidates; init=0.0)
-        <= data.budget_R)
+    # 1. Contrainte de budget PV (avec init=0.0)
+    @constraint(model, sum(x_pv_kW[i] for i in pv_c; init=0.0) * 1500.0 <= data.budget_PV)
 
-    @constraint(model, budget_infra,
-        sum(data.cost_unit_H[e]  * x_H[e]  for e in 1:E; init=0.0) +
-        sum(data.cost_unit_SW[e] * x_SW[e] for e in 1:E; init=0.0)
-        <= data.budget_H + data.budget_SW)
+    # 2. Capacité physique PV
+    @constraint(model, c_max_pv[i in pv_c], x_pv_kW[i] <= data.nodes[i].max_pv_kW)
 
-    return model, x_R_bat, x_R_gen, x_H, x_SW, theta, bat_candidates, gen_candidates
+    # 3. Objectif complet (avec init=0.0 pour le PV)
+    @objective(model, Min, invest_R + sum(x_pv_kW[i] * 1500.0 for i in pv_c; init=0.0) + theta)
+
+    # Budget Résilience
+    @constraint(model, invest_R <= data.budget_R)
+
+
+    return model, x_bat_kW, x_bat_kWh, x_gen_kW, x_pv_kW, x_H, x_SW, theta
 end
 
-
-function run_benders(data::GridData, K::Int;
-                     max_iter::Int=100, tol::Float64=1e-4)
-
-    scenarios = generate_scenarios(data, K)
-    K_eff     = length(scenarios)
-    @info "Scénarios générés : $K_eff (demandés : $K)"
-
-    if K_eff == 0
-        @error "Aucun scénario généré, vérifier les prob_failure"
-        return (x_R_bat=Dict{Int,Float64}(), x_R_gen=Dict{Int,Float64}(),
-                x_H=Float64[], x_SW=Float64[], LB=-Inf, UB=Inf)
-    end
-
-    master, x_R_bat, x_R_gen, x_H, x_SW, theta, bat_cands, gen_cands =
-        build_master_problem(data)
-
-    N  = length(data.nodes)
-    E  = length(data.edges)
-    LB = -Inf
-    UB = +Inf
+function run_benders(data::GridData, scenarios; max_iter=50, tol=1e-4)
+    master, x_bat, x_batE, x_gen, x_pv, x_H, x_SW, theta = build_master_problem(data)
+    K = length(scenarios)
+    
+    # On récupère les axes pour éviter les erreurs d'indexation
+    ids_bat = axes(x_bat, 1)
+    ids_gen = axes(x_gen, 1)
+    ids_pv  = axes(x_pv, 1)
+    ids_sw  = axes(x_SW, 1)
+    ids_H   = 1:length(data.edges)
 
     for iter in 1:max_iter
-
-        # ── ETAPE 1 : Résoudre le master ──────────────────────────────────
         optimize!(master)
+        
+        # Valeurs actuelles du Master
+        v_bat  = Dict(i => value(x_bat[i])  for i in ids_bat)
+        v_batE = Dict(i => value(x_batE[i]) for i in ids_bat)
+        v_gen  = Dict(i => value(x_gen[i])  for i in ids_gen)
+        v_pv   = Dict(i => value(x_pv[i])   for i in ids_pv)
+        v_H    = value.(x_H)
+        v_SW   = Dict(e => value(x_SW[e])   for e in ids_sw)
 
-        if termination_status(master) != MOI.OPTIMAL
-            @error "Master non optimal à l'itération $iter"
-            break
-        end
-
-        LB          = objective_value(master)
-        x_R_bat_val = Dict(i => value(x_R_bat[i]) for i in bat_cands)
-        x_R_gen_val = Dict(i => value(x_R_gen[i]) for i in gen_cands)
-        x_H_val     = [value(x_H[e]) for e in 1:E]
-        x_SW_val    = [value(x_SW[e]) for e in 1:E]
-        theta_val   = value(theta)
-
-        # ── ETAPE 2 : Sous-problèmes + coupe agrégée ──────────────────────
+        # Initialisation des accumulateurs de résultats
         total_obj = 0.0
-        agg_obj   = 0.0
-        agg_R     = zeros(N)   # gradient agrégé sur x_R (bat + gen)
-        agg_H     = zeros(E)   # gradient agrégé sur x_H
-        agg_SW    = zeros(E)   # gradient agrégé sur x_SW
+        g_bat_kW  = Dict(i => 0.0 for i in ids_bat)
+        g_bat_kWh = Dict(i => 0.0 for i in ids_bat)
+        g_gen     = Dict(i => 0.0 for i in ids_gen)
+        g_pv      = Dict(i => 0.0 for i in ids_pv)
+        g_H       = zeros(length(ids_H))
+        g_SW      = Dict(e => 0.0 for e in ids_sw)
 
-        for (k, scenario) in enumerate(scenarios)
-
-            obj_k, duals_R, duals_H, duals_SW = solve_subproblem(
-                data, scenario,
-                x_R_bat_val, x_R_gen_val,
-                x_H_val, x_SW_val,
-                bat_cands, gen_cands;
-                debug = (iter == 1 && k == 1)
-            )
-
-            if obj_k == Inf
-                @warn "Scénario $k infaisable, ignoré"
-                continue
+        # Résolution des sous-problèmes (Second Stade)
+        for sc in scenarios
+            res = solve_subproblem(data, sc, v_bat, v_batE, v_gen, v_pv, v_H, v_SW)
+            
+            total_obj += res.obj / K
+            
+            # Accumulation des gradients (poids 1/K pour la moyenne attendue)
+            for i in ids_bat
+                g_bat_kW[i]  += res.d_bat_kW[i]  / K
+                g_bat_kWh[i] += res.d_bat_kWh[i] / K
             end
-
-            total_obj += obj_k / K_eff
-
-            # Accumule les gradients pondérés par 1/K_eff
-            agg_obj += obj_k  / K_eff
-            agg_R   += duals_R / K_eff
-            agg_H   += duals_H / K_eff
-            agg_SW  += duals_SW / K_eff
+            for i in ids_gen
+                g_gen[i] += res.d_gen[i] / K
+            end
+            for i in ids_pv
+                g_pv[i] += res.d_pv[i] / K
+            end
+            for e in ids_H
+                g_H[e] += res.d_H[e] / K
+            end
+            for e in ids_sw
+                g_SW[e] += res.d_SW[e] / K
+            end
         end
 
-        UB = min(UB, total_obj)
+        current_theta = value(theta)
+        println("Iter $iter : Master Theta = $(round(current_theta,2)) | Recours Moyen = $(round(total_obj,2))")
 
-        # ── COUPE AGREGEE DE BENDERS ───────────────────────────────────────
-        # Une seule coupe par itération sur l'espérance des gradients
-        if theta_val < agg_obj - tol
-            @constraint(master,
-                theta >= agg_obj
+        # --- AJOUT DE LA COUPE DE BENDERS COMPLÈTE ---
+        # On utilise init=0.0 pour chaque sum au cas où une catégorie de candidat est vide
+        @constraint(master, theta >= total_obj + 
+            sum(g_bat_kW[i]  * (x_bat[i]  - v_bat[i])  for i in ids_bat;  init=0.0) +
+            sum(g_bat_kWh[i] * (x_batE[i] - v_batE[i]) for i in ids_bat;  init=0.0) +
+            sum(g_gen[i]     * (x_gen[i]  - v_gen[i])  for i in ids_gen;  init=0.0) +
+            sum(g_pv[i]      * (x_pv[i]   - v_pv[i])   for i in ids_pv;   init=0.0) +
+            sum(g_H[e]       * (x_H[e]    - v_H[e])    for e in ids_H;    init=0.0) +
+            sum(g_SW[e]      * (x_SW[e]   - v_SW[e])   for e in ids_sw;   init=0.0)
+        )
 
-                    # Gradient sur batteries
-                    + sum(agg_R[i] * (x_R_bat[i] - x_R_bat_val[i])
-                          for i in bat_cands; init=0.0)
-
-                    # Gradient sur générateurs
-                    + sum(agg_R[i] * (x_R_gen[i] - x_R_gen_val[i])
-                          for i in gen_cands; init=0.0)
-
-                    # Gradient sur hardening
-                    + sum(agg_H[e] * (x_H[e] - x_H_val[e])
-                          for e in 1:E; init=0.0)
-
-                    # Gradient sur switches
-                    + sum(agg_SW[e] * (x_SW[e] - x_SW_val[e])
-                          for e in 1:E; init=0.0)
-            )
-        end
-
-        @info "Iter $iter | LB = $(round(LB, digits=4)) | " *
-              "UB = $(round(UB, digits=4)) | " *
-              "Gap = $(round((UB-LB)/max(1.0,abs(UB))*100, digits=2))%"
-
-        # ── CONVERGENCE ────────────────────────────────────────────────────
-        if UB - LB <= tol * max(1.0, abs(UB))
-            @info "Convergence atteinte à l'itération $iter"
+        # Test de convergence
+        if abs(total_obj - current_theta) < tol
+            println("✅ Convergence atteinte !")
             break
         end
     end
-
-    # --- SOLUTION FINALE ---
-    # On résout le master une dernière fois pour avoir un statut valide
-    optimize!(master)
-
-    if termination_status(master) != MOI.OPTIMAL
-        @warn "Pas de solution optimale disponible en fin de boucle"
-        return (x_R_bat=Dict{Int,Float64}(), x_R_gen=Dict{Int,Float64}(),
-                x_H=zeros(E), x_SW=zeros(E),
-                LB=LB, UB=UB)
-    end
-
-    return (
-        x_R_bat = Dict(i => value(x_R_bat[i]) for i in bat_cands),
-        x_R_gen = Dict(i => value(x_R_gen[i]) for i in gen_cands),
-        x_H     = [value(x_H[e]) for e in 1:E],
-        x_SW    = [value(x_SW[e]) for e in 1:E],
-        LB      = LB,
-        UB      = UB
-    )
 end
