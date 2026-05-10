@@ -1,33 +1,43 @@
 """
-Monte Carlo simulation of electrical network failures adapted to the
-French distribution grid context, going beyond the uniform 0.05 baseline
-used in Rossmann et al. (2026).
+simulation_mtbf.py
 
-FranceMonteCarloSimulator : pipeline block
-    Simulates multiple categories of failure events specific to France,
-    computes a per-edge prob_failure that reflects the real risk exposure
-    of each cable based on its physical properties and the French grid context.
+MTBF-based (Mean Time Between Failures) Monte Carlo scenario generator.
+Replaces the weather-based simulation for the POC phase.
 
-    Reads  context["graph"] — enriched graph from FeatureEngineer
-    Writes context["graph"] — graph with prob_failure on each edge
-           context["prob_failure_by_event"] — breakdown by event type
+MTBFScenarioGenerator : pipeline block
+    Generates K independent failure scenarios based on mechanical reliability
+    (MTBF) rather than correlated meteorological events. Each component
+    fails independently following a Bernoulli draw calibrated on industrial
+    MTBF standards. This eliminates spatial correlation issues that would
+    produce statistically invalid results with a basic Python script.
 
-Event categories simulated:
-    Atlantic storms    : high-impact, length and exposure dependent
-    Heatwave overload  : demand-driven thermal stress
-    Cold snap / ice    : icing on long aerial lines
-    Lightning strikes  : length-dependent, random
-    Cable aging        : resistance-based baseline fragility
-    Winter demand peak : France-specific, heating load driven
+    IMPORTANT — CRN Architecture:
+    This block does NOT inject prob_failure into the graph object.
+    All stochastic data lives exclusively in context["scenarios"].
 
-Combination:
-    Final prob_failure = weighted average across all event types.
-    Weights reflect the relative contribution of each event category
-    in the French grid failure statistics.
+    Reads  context["graph"]     — enriched graph from FeatureEngineer
+    Writes context["scenarios"] — list of K scenario dicts
+
+MTBF parameters (industrial defaults, non-contestable by clients):
+    Lines    : p_failure = 0.05 × length_km (length-scaled Bernoulli)
+               Longer cables accumulate more mechanical stress per year.
+    Nodes    : p_failure = 0.01 (standard equipment MTBF)
+               Root (substation) : p_failure = 0.005 (higher maintenance)
+
+Independence property:
+    Unlike storm simulations, MTBF failures are strictly independent events.
+    A failing cable does not affect the probability of any other component.
+    This allows simple Bernoulli draws without spatial covariance modeling.
+
+Energy integration (Mode E) — identical to ArticleScenarioGenerator:
+    E_{i,s} = D_{i,base} × T_s × variation_factor
+    Single energy value per node per scenario, no temporal series.
 
 Context keys written:
-    graph                  : nx.Graph — edges enriched with prob_failure
-    prob_failure_by_event  : dict { event_name → { edge → prob } }
+    scenarios : list[dict] with keys:
+        line_outages    : dict { (u,v) → bool }
+        node_outages    : dict { node → bool }
+        node_energy_kWh : dict { node → float }
 """
 
 from __future__ import annotations
@@ -38,297 +48,141 @@ import networkx as nx
 from base_handler import Handler
 
 
-_DEFAULT_EVENT_WEIGHTS = {
-    "atlantic_storm":   0.30,
-    "heatwave":         0.20,
-    "cold_snap":        0.15,
-    "lightning":        0.10,
-    "cable_aging":      0.15,
-    "winter_peak":      0.10,
-}
+_DEFAULT_LINE_FAILURE_RATE      = 0.05
+_DEFAULT_NODE_FAILURE_PROB      = 0.01
+_DEFAULT_SUBSTATION_FAILURE_PROB = 0.005
+_DEFAULT_SCENARIO_DURATION_H    = 6
 
 
-class FranceMonteCarloSimulator(Handler):
+class MTBFScenarioGenerator(Handler):
     """
-    Compute per-edge failure probabilities via Monte Carlo simulation
-    tailored to the French electrical distribution grid context.
-
     Args:
-        n_simulations  : number of Monte Carlo draws per event type
-        event_weights  : dict overriding default weights per event category
-        random_seed    : seed for reproducibility
+        n_scenarios          : number of independent scenarios to generate
+        line_failure_rate    : failure probability per km of line
+        node_failure_prob    : failure probability for standard nodes
+        substation_failure_prob : failure probability for root node
+        scenario_duration_h  : fixed outage duration in hours for energy integration
+        random_seed          : seed for reproducibility
     """
 
     def __init__(
         self,
-        n_simulations: int = 10_000,
-        event_weights: dict[str, float] | None = None,
+        n_scenarios: int = 200,
+        line_failure_rate: float = _DEFAULT_LINE_FAILURE_RATE,
+        node_failure_prob: float = _DEFAULT_NODE_FAILURE_PROB,
+        substation_failure_prob: float = _DEFAULT_SUBSTATION_FAILURE_PROB,
+        scenario_duration_h: int = _DEFAULT_SCENARIO_DURATION_H,
         random_seed: int = 42,
     ):
         super().__init__()
-        self.n_simulations = n_simulations
-        self.event_weights = event_weights or _DEFAULT_EVENT_WEIGHTS
+        self.n_scenarios = n_scenarios
+        self.line_failure_rate = line_failure_rate
+        self.node_failure_prob = node_failure_prob
+        self.substation_failure_prob = substation_failure_prob
+        self.scenario_duration_h = scenario_duration_h
         self.random_seed = random_seed
 
     def handle(self, context: dict) -> dict:
         rng = np.random.default_rng(self.random_seed)
         graph = context["graph"]
 
-        edge_properties = self._extract_edge_properties(graph)
-
-        prob_failure_by_event = {
-            "atlantic_storm": self._simulate_atlantic_storm(edge_properties, rng),
-            "heatwave":       self._simulate_heatwave(edge_properties, graph, rng),
-            "cold_snap":      self._simulate_cold_snap(edge_properties, rng),
-            "lightning":      self._simulate_lightning(edge_properties, rng),
-            "cable_aging":    self._compute_aging_fragility(edge_properties),
-            "winter_peak":    self._simulate_winter_peak(edge_properties, graph, rng),
-        }
-
-        combined = self._combine_probabilities(
-            prob_failure_by_event, self.event_weights
+        line_failure_probs = self._compute_line_failure_probs(graph)
+        context["scenarios"] = self._generate_scenarios(
+            graph, line_failure_probs, rng
         )
-
-        for u, v in graph.edges():
-            graph.edges[u, v]["prob_failure"] = round(
-                float(combined.get((u, v), 0.05)), 6
-            )
-
-        context["prob_failure_by_event"] = prob_failure_by_event
 
         return self.pass_to_next(context)
 
-    def _extract_edge_properties(self, graph: nx.Graph) -> dict:
-        properties = {}
-        lengths = np.array([
-            graph.edges[u, v].get("length_km", 0.3)
-            for u, v in graph.edges()
-        ], dtype=float)
+    def _compute_line_failure_probs(self, graph: nx.Graph) -> dict:
+        """
+        Compute per-edge failure probability scaled by line length.
 
-        max_length = lengths.max() if lengths.max() > 0 else 1.0
+        p_line = min(failure_rate × length_km, 1.0)
+        This reflects the physical reality that longer lines have more
+        exposure to mechanical stress (wind, vibration, temperature cycles).
+        """
+        failure_probs = {}
+        for u, v, attributes in graph.edges(data=True):
+            length = float(attributes.get("length_km", 1.0))
+            probability = min(self.line_failure_rate * length, 1.0)
+            failure_probs[(u, v)] = probability
+        return failure_probs
 
-        for index, (u, v) in enumerate(graph.edges()):
-            attributes = graph.edges[u, v]
-            length = attributes.get("length_km", 0.3)
-            properties[(u, v)] = {
-                "length_km":          float(length),
-                "normalized_length":  float(length / max_length),
-                "demand_source":      float(graph.nodes[u].get("demand_kw", 0.0)),
-                "demand_target":      float(graph.nodes[v].get("demand_kw", 0.0)),
-            }
-
-        return properties
-
-    def _simulate_atlantic_storm(
+    def _generate_scenarios(
         self,
-        edge_properties: dict,
+        graph: nx.Graph,
+        line_failure_probs: dict,
         rng: np.random.Generator,
-    ) -> dict:
-        """
-        Atlantic storms hit France's western corridor (Brittany to South-West)
-        with high intensity. Longer and more exposed lines fail significantly
-        more often. Storm intensity is itself drawn from a heavy-tailed
-        distribution reflecting observed Xynthia / Ciaran-class events.
-        """
-        failure_counts = {edge: 0 for edge in edge_properties}
-
-        for _ in range(self.n_simulations):
-            storm_intensity = float(rng.weibull(1.5))
-
-            for edge, properties in edge_properties.items():
-                exposure_factor = properties["normalized_length"]
-                base_prob = 0.05 + 0.25 * exposure_factor * storm_intensity
-                failure_prob = min(base_prob, 1.0)
-                if rng.random() < failure_prob:
-                    failure_counts[edge] += 1
-
-        return {
-            edge: count / self.n_simulations
-            for edge, count in failure_counts.items()
+    ) -> list[dict]:
+        scenarios = []
+        edges = list(graph.edges())
+        nodes = list(graph.nodes())
+        root_nodes = {
+            node for node, attributes in graph.nodes(data=True)
+            if attributes.get("is_root", False)
         }
 
-    def _simulate_heatwave(
+        for _ in range(self.n_scenarios):
+            scenarios.append(
+                self._draw_scenario(
+                    edges, nodes, root_nodes,
+                    line_failure_probs, graph, rng,
+                )
+            )
+
+        return scenarios
+
+    def _draw_scenario(
         self,
-        edge_properties: dict,
+        edges: list,
+        nodes: list,
+        root_nodes: set,
+        line_failure_probs: dict,
+        graph: nx.Graph,
+        rng: np.random.Generator,
+    ) -> dict:
+        line_outages = {
+            (u, v): bool(rng.random() < line_failure_probs.get((u, v), self.line_failure_rate))
+            for u, v in edges
+        }
+
+        node_outages = {
+            node: bool(
+                rng.random() < (
+                    self.substation_failure_prob
+                    if node in root_nodes
+                    else self.node_failure_prob
+                )
+            )
+            for node in nodes
+        }
+
+        node_energy_kWh = self._integrate_energy(nodes, graph, rng)
+
+        return {
+            "line_outages":    line_outages,
+            "node_outages":    node_outages,
+            "node_energy_kWh": node_energy_kWh,
+        }
+
+    def _integrate_energy(
+        self,
+        nodes: list,
         graph: nx.Graph,
         rng: np.random.Generator,
     ) -> dict:
         """
-        Heatwaves drive demand spikes through air conditioning, causing
-        thermal overload on lines already operating near capacity.
-        Lines feeding high-demand nodes are most at risk.
-        France experiences increasingly severe heatwaves since 2003.
+        Energy Mode (Mode E) integration.
+
+        E_{i,s} = D_{i,base} × T_s × ξ^D
+        where ξ^D ~ Normal(1.0, 0.1) is a scalar demand variation factor.
+        Result is in kWh.
         """
-        total_demand = sum(
-            attributes.get("demand_kw", 0.0)
-            for _, attributes in graph.nodes(data=True)
-        )
-        max_demand = max(
-            (properties["demand_source"] + properties["demand_target"])
-            for properties in edge_properties.values()
-        ) or 1.0
-
-        failure_counts = {edge: 0 for edge in edge_properties}
-
-        for _ in range(self.n_simulations):
-            heat_intensity = float(np.clip(rng.normal(0.5, 0.3), 0.0, 1.0))
-
-            for edge, properties in edge_properties.items():
-                line_load = (
-                    properties["demand_source"] + properties["demand_target"]
-                ) / max_demand
-                thermal_stress = line_load * heat_intensity
-                failure_prob = min(0.01 + 0.15 * thermal_stress, 1.0)
-                if rng.random() < failure_prob:
-                    failure_counts[edge] += 1
-
-        return {
-            edge: count / self.n_simulations
-            for edge, count in failure_counts.items()
-        }
-
-    def _simulate_cold_snap(
-        self,
-        edge_properties: dict,
-        rng: np.random.Generator,
-    ) -> dict:
-        """
-        Ice accumulation on aerial lines increases mechanical stress and
-        can cause cable rupture under combined weight and wind load.
-        Longer lines accumulate more ice and are more vulnerable.
-        Cold snaps affect France's central plateau and mountainous areas.
-        """
-        failure_counts = {edge: 0 for edge in edge_properties}
-
-        for _ in range(self.n_simulations):
-            ice_severity = float(np.clip(rng.exponential(0.3), 0.0, 1.0))
-
-            for edge, properties in edge_properties.items():
-                ice_load_factor = properties["normalized_length"] * ice_severity
-                failure_prob = min(0.02 + 0.20 * ice_load_factor, 1.0)
-                if rng.random() < failure_prob:
-                    failure_counts[edge] += 1
-
-        return {
-            edge: count / self.n_simulations
-            for edge, count in failure_counts.items()
-        }
-
-    def _simulate_lightning(
-        self,
-        edge_properties: dict,
-        rng: np.random.Generator,
-    ) -> dict:
-        """
-        Lightning causes instantaneous tripping on aerial lines.
-        Probability scales with line length — longer lines present a
-        larger target surface. France's south-west has the highest
-        keraunic level (thunderstorm frequency) in metropolitan France.
-        """
-        failure_counts = {edge: 0 for edge in edge_properties}
-
-        for _ in range(self.n_simulations):
-            storm_activity = float(rng.uniform(0.0, 1.0))
-
-            for edge, properties in edge_properties.items():
-                failure_prob = min(
-                    0.01 + 0.08 * properties["normalized_length"] * storm_activity,
-                    1.0,
-                )
-                if rng.random() < failure_prob:
-                    failure_counts[edge] += 1
-
-        return {
-            edge: count / self.n_simulations
-            for edge, count in failure_counts.items()
-        }
-
-    def _compute_aging_fragility(
-        self,
-        edge_properties: dict,
-    ) -> dict:
-        """
-        Cable aging is not a random event but a deterministic baseline
-        fragility that increases failure probability regardless of external
-        events. Longer cables have accumulated more mechanical stress over
-        their lifetime. This models the French grid's aging infrastructure
-        where a significant portion of lines are over 30 years old.
-        No Monte Carlo is needed — this is a direct physical mapping.
-        """
-        return {
-            edge: round(
-                0.02 + 0.06 * properties["normalized_length"], 6
+        node_energy = {}
+        for node in nodes:
+            base_demand_kw = graph.nodes[node].get("demand_kw", 0.0)
+            variation_factor = float(np.clip(rng.normal(1.0, 0.1), 0.0, None))
+            node_energy[node] = float(
+                base_demand_kw * self.scenario_duration_h * variation_factor
             )
-            for edge, properties in edge_properties.items()
-        }
-
-    def _simulate_winter_peak(
-        self,
-        edge_properties: dict,
-        graph: nx.Graph,
-        rng: np.random.Generator,
-    ) -> dict:
-        """
-        France's winter demand peak is unique in Europe due to the dominance
-        of electric heating. On cold winter mornings, the entire country
-        simultaneously activates heating, causing demand surges that can push
-        lines beyond their rated capacity even without any weather event.
-        Lines feeding high-demand areas are most exposed to this phenomenon.
-        """
-        max_demand = max(
-            (properties["demand_source"] + properties["demand_target"])
-            for properties in edge_properties.values()
-        ) or 1.0
-
-        failure_counts = {edge: 0 for edge in edge_properties}
-
-        for _ in range(self.n_simulations):
-            peak_severity = float(np.clip(rng.normal(0.4, 0.2), 0.0, 1.0))
-
-            for edge, properties in edge_properties.items():
-                load_ratio = (
-                    properties["demand_source"] + properties["demand_target"]
-                ) / max_demand
-                overload_prob = min(
-                    0.01 + 0.12 * load_ratio * peak_severity, 1.0
-                )
-                if rng.random() < overload_prob:
-                    failure_counts[edge] += 1
-
-        return {
-            edge: count / self.n_simulations
-            for edge, count in failure_counts.items()
-        }
-
-    def _combine_probabilities(
-        self,
-        prob_failure_by_event: dict[str, dict],
-        weights: dict[str, float],
-    ) -> dict:
-        """
-        Weighted average of per-event failure probabilities.
-
-        Each event type contributes proportionally to its weight.
-        The final prob_failure per edge reflects the full spectrum of
-        risk exposures that a French distribution line faces over its lifetime.
-        Probabilities are clipped to [0.0, 1.0] after combination.
-        """
-        total_weight = sum(weights.values())
-        normalized_weights = {
-            event: weight / total_weight
-            for event, weight in weights.items()
-        }
-
-        all_edges = set()
-        for event_probs in prob_failure_by_event.values():
-            all_edges.update(event_probs.keys())
-
-        combined = {}
-        for edge in all_edges:
-            weighted_sum = sum(
-                normalized_weights.get(event, 0.0) * event_probs.get(edge, 0.0)
-                for event, event_probs in prob_failure_by_event.items()
-            )
-            combined[edge] = float(np.clip(weighted_sum, 0.0, 1.0))
-
-        return combined
+        return node_energy

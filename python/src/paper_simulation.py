@@ -2,34 +2,45 @@
 simulation_article.py
 
 Exact reproduction of the scenario generation methodology described in
-Rossmann et al. (2026), Appendix B and Section 4.1.
+Rossmann et al. (2026), Appendix B and Section 4.1, adapted to the CRN
+architecture and Energy Approximation mode (Mode E).
 
 ArticleScenarioGenerator : pipeline block
-    Generates K independent outage scenarios following the paper's exact
-    stochastic model. Each scenario contains line outages, node outages,
-    demand realizations per time period, and an outage duration.
+    Generates K independent outage scenarios following the paper's stochastic
+    model. Scenarios are stored in context for downstream JSONScenariosExporter.
+
+    IMPORTANT — CRN Architecture:
+    This block does NOT inject prob_failure into the graph object.
+    The graph remains a deterministic physical referential.
+    All stochastic data lives exclusively in context["scenarios"].
+
+    Energy Approximation (Mode E):
+    Temporal demand series are integrated into a single energy value per node
+    per scenario: E_{i,s} = D_{i,base} × Σ_{t=1}^{T_s} ξ^D_{i,t}
+    This avoids RAM saturation from multi-period temporal parsing in Julia.
 
     Reads  context["graph"]     — enriched graph from FeatureEngineer
-           context["net"]       — pandapower network for demand data
     Writes context["scenarios"] — list of K scenario dicts
-           context["prob_failure_article"] — empirical line failure freq.
 
 Scenario generation rules (Appendix B):
-    Line outages  : Bernoulli(0.05) per line. Scenarios with zero line
-                    outages are rejected and resampled.
-    Node outages  : Bernoulli(0.5) for substation, Bernoulli(0.05) others.
+    Line outages  : Bernoulli(0.05) per line. Zero-outage scenarios rejected.
+    Node outages  : Bernoulli(0.5) substation, Bernoulli(0.05) others.
     Duration T_k  : sampled from short / medium / long distribution (Table 6).
-    Demand ξ^D_it : normal distribution around feeder mean values.
-    Solar ξ^PV_it : hourly capacity factors (uniform random starting hour).
+    Demand ξ^D_it : normal(1.0, 0.1) multiplicative factor per node per period.
+    Energy E_{i,s}: D_{i,base} × sum of demand factors over T_s periods.
 
-Duration distributions (Table 6) — time periods in hours:
+Duration distributions (Table 6):
     short  : 1(10%) 2(20%) 6(50%) 12(20%) 24(0%)
     medium : 1(10%) 2(20%) 6(40%) 12(20%) 24(10%)
     long   : 1(20%) 2(20%) 6(20%) 12(20%) 24(20%)
 
 Context keys written:
-    scenarios             : list[dict] — K generated scenarios
-    prob_failure_article  : dict { edge (u,v) → empirical failure frequency }
+    scenarios : list[dict] with keys:
+        duration        : int
+        starting_hour   : int
+        line_outages    : dict { (u,v) → bool }
+        node_outages    : dict { node → bool }
+        node_energy_kWh : dict { node → float } — integrated energy (Mode E)
 """
 
 from __future__ import annotations
@@ -46,19 +57,17 @@ _DURATION_DISTRIBUTIONS = {
     "long":   {1: 0.20, 2: 0.20, 6: 0.20, 12: 0.20, 24: 0.20},
 }
 
-_LINE_FAILURE_PROBABILITY   = 0.05
-_NODE_FAILURE_PROBABILITY   = 0.05
+_LINE_FAILURE_PROBABILITY       = 0.05
+_NODE_FAILURE_PROBABILITY       = 0.05
 _SUBSTATION_FAILURE_PROBABILITY = 0.50
-_TOTAL_HOURS_PER_YEAR       = 8760
+_TOTAL_HOURS_PER_YEAR           = 8760
 
 
 class ArticleScenarioGenerator(Handler):
     """
-    Generate K outage scenarios exactly as described in Rossmann et al. (2026).
-
     Args:
-        n_scenarios      : number of scenarios K to generate (paper uses 10–200)
-        duration_profile : 'short', 'medium', or 'long' (Table 6 of the paper)
+        n_scenarios      : number of scenarios K to generate (paper: 10–200)
+        duration_profile : 'short', 'medium', or 'long' (Table 6)
         random_seed      : seed for reproducibility
     """
 
@@ -77,20 +86,15 @@ class ArticleScenarioGenerator(Handler):
         rng = np.random.default_rng(self.random_seed)
         graph = context["graph"]
 
-        scenarios = self._generate_scenarios(graph, rng)
-        prob_failure = self._compute_empirical_prob_failure(graph, scenarios)
-
-        context["scenarios"] = scenarios
-        context["prob_failure_article"] = prob_failure
-
-        for u, v in graph.edges():
-            graph.edges[u, v]["prob_failure"] = round(
-                prob_failure.get((u, v), _LINE_FAILURE_PROBABILITY), 6
-            )
+        context["scenarios"] = self._generate_scenarios(graph, rng)
 
         return self.pass_to_next(context)
 
-    def _generate_scenarios(self, graph: nx.Graph, rng: np.random.Generator) -> list[dict]:
+    def _generate_scenarios(
+        self,
+        graph: nx.Graph,
+        rng: np.random.Generator,
+    ) -> list[dict]:
         scenarios = []
         edges = list(graph.edges())
         nodes = list(graph.nodes())
@@ -105,7 +109,8 @@ class ArticleScenarioGenerator(Handler):
         while len(scenarios) < self.n_scenarios:
             scenario = self._draw_scenario(
                 edges, nodes, root_nodes,
-                duration_values, duration_weights, rng,
+                duration_values, duration_weights,
+                graph, rng,
             )
             if scenario is not None:
                 scenarios.append(scenario)
@@ -119,6 +124,7 @@ class ArticleScenarioGenerator(Handler):
         root_nodes: set,
         duration_values: list,
         duration_weights: list,
+        graph: nx.Graph,
         rng: np.random.Generator,
     ) -> dict | None:
         duration = int(rng.choice(duration_values, p=duration_weights))
@@ -131,51 +137,49 @@ class ArticleScenarioGenerator(Handler):
         if not any(line_outages.values()):
             return None
 
-        node_outages = {}
-        for node in nodes:
-            failure_prob = (
-                _SUBSTATION_FAILURE_PROBABILITY
-                if node in root_nodes
-                else _NODE_FAILURE_PROBABILITY
+        node_outages = {
+            node: bool(
+                rng.random() < (
+                    _SUBSTATION_FAILURE_PROBABILITY
+                    if node in root_nodes
+                    else _NODE_FAILURE_PROBABILITY
+                )
             )
-            node_outages[node] = bool(rng.random() < failure_prob)
+            for node in nodes
+        }
 
         starting_hour = int(rng.integers(0, _TOTAL_HOURS_PER_YEAR))
 
-        demand_variations = {
-            (node, period): float(rng.normal(1.0, 0.1))
-            for node in nodes
-            for period in range(1, duration + 1)
-        }
-
-        solar_capacity_factors = {
-            period: float(np.clip(rng.normal(0.15, 0.12), 0.0, 1.0))
-            for period in range(1, duration + 1)
-        }
+        node_energy_kWh = self._integrate_energy(
+            nodes, graph, duration, rng
+        )
 
         return {
-            "duration":              duration,
-            "starting_hour":         starting_hour,
-            "line_outages":          line_outages,
-            "node_outages":          node_outages,
-            "demand_variations":     demand_variations,
-            "solar_capacity_factors": solar_capacity_factors,
+            "duration":       duration,
+            "starting_hour":  starting_hour,
+            "line_outages":   line_outages,
+            "node_outages":   node_outages,
+            "node_energy_kWh": node_energy_kWh,
         }
 
-    def _compute_empirical_prob_failure(
+    def _integrate_energy(
         self,
+        nodes: list,
         graph: nx.Graph,
-        scenarios: list[dict],
+        duration: int,
+        rng: np.random.Generator,
     ) -> dict:
-        failure_counts = {(u, v): 0 for u, v in graph.edges()}
+        """
+        Energy Mode (Mode E) temporal integration.
 
-        for scenario in scenarios:
-            for edge, failed in scenario["line_outages"].items():
-                if edge in failure_counts and failed:
-                    failure_counts[edge] += 1
-
-        total = len(scenarios)
-        return {
-            edge: count / total
-            for edge, count in failure_counts.items()
-        }
+        E_{i,s} = D_{i,base} × Σ_{t=1}^{T_s} ξ^D_{i,t}
+        where ξ^D_{i,t} ~ Normal(1.0, 0.1) is the demand variation factor.
+        Result is in kWh (base demand in kW × duration factor).
+        """
+        node_energy = {}
+        for node in nodes:
+            base_demand_kw = graph.nodes[node].get("demand_kw", 0.0)
+            demand_factors = rng.normal(1.0, 0.1, size=duration)
+            demand_factors = np.clip(demand_factors, 0.0, None)
+            node_energy[node] = float(base_demand_kw * demand_factors.sum())
+        return node_energy
