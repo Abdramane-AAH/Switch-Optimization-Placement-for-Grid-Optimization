@@ -11,7 +11,9 @@ println("Démarrage de l'Usine avec $(nworkers()) workers.")
 
 # 2. Chargement des dépendances sur TOUS les cœurs
 @everywhere begin
-    using DataFrames, CSV, StatsBase, JSON3, Graphs
+    using DataFrames, CSV, StatsBase, JSON3, Graphs, JuMP, Gurobi
+    # Création d'un environnement unique par cœur
+    const GRB_ENV = Gurobi.Env()
     
     include("src/core/types.jl")
     include("src/physics/reducer.jl")
