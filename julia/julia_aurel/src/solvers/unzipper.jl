@@ -50,9 +50,9 @@ function run_hierarchical_unzipping(macro_solution, super_nodes, nodes_df, edges
                 # Si la source ET la cible de cette vraie ligne sont à l'intérieur de notre zone
                 if haskey(phys_to_local, row.source) && haskey(phys_to_local, row.target)
                     push!(local_edges, ReducedEdge(
+                        row.edge_id,
                         phys_to_local[row.source],
                         phys_to_local[row.target],
-                        row.edge_id,
                         row.length_km,
                         row.capacity,
                         false # Pas de switchs à placer en intra-zone
