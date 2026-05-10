@@ -109,28 +109,28 @@ class MTBFScenarioGenerator(Handler):
         return failure_probs
 
     def _generate_scenarios(
-        self,
-        graph: nx.Graph,
-        line_failure_probs: dict,
-        rng: np.random.Generator,
-    ) -> list[dict]:
-        scenarios = []
-        edges = list(graph.edges())
-        nodes = list(graph.nodes())
-        root_nodes = {
-            node for node, attributes in graph.nodes(data=True)
-            if attributes.get("is_root", False)
-        }
+            self,
+            graph: nx.Graph,
+            line_failure_probs: dict,
+            rng: np.random.Generator,
+        ) -> list[dict]:
+            scenarios = []
+            edges = list(graph.edges())
+            nodes = list(graph.nodes())
+            root_nodes = {
+                node for node, attributes in graph.nodes(data=True)
+                if attributes.get("is_root", False)
+            }
 
-        for _ in range(self.n_scenarios):
-            scenarios.append(
-                self._draw_scenario(
+            while len(scenarios) < self.n_scenarios:
+                scenario = self._draw_scenario(
                     edges, nodes, root_nodes,
                     line_failure_probs, graph, rng,
                 )
-            )
+                if scenario is not None:
+                    scenarios.append(scenario)
 
-        return scenarios
+            return scenarios
 
     def _draw_scenario(
         self,
@@ -140,11 +140,14 @@ class MTBFScenarioGenerator(Handler):
         line_failure_probs: dict,
         graph: nx.Graph,
         rng: np.random.Generator,
-    ) -> dict:
+    ) -> dict | None:
         line_outages = {
             (u, v): bool(rng.random() < line_failure_probs.get((u, v), self.line_failure_rate))
             for u, v in edges
         }
+
+        if not any(line_outages.values()):
+            return None
 
         node_outages = {
             node: bool(
