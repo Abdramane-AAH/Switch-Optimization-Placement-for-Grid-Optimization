@@ -44,7 +44,7 @@ function reduce_topology(nodes_df::DataFrame, edges_df::DataFrame, config_edge_i
         
         # Instanciation de la structure stricte (SANS probabilités)
         super_nodes[super_id] = SuperNode(
-            super_id, is_root, total_demand, total_cost, 
+            super_id, zone, is_root, total_demand, total_cost, 
             can_bat, can_gen, can_pv, max_pv
         )
     end
@@ -64,6 +64,7 @@ function reduce_topology(nodes_df::DataFrame, edges_df::DataFrame, config_edge_i
                 push!(reduced_edges, ReducedEdge(
                     source_super, 
                     target_super, 
+                    row.edge_id,
                     row.length_km, 
                     row.capacity, 
                     true # has_switch_candidate implicite
