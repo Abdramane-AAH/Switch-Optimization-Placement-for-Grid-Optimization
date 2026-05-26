@@ -1,8 +1,9 @@
-using JuMP, Gurobi
+using JuMP, HiGHS
 
 function build_master_problem(data::GridData)
-    model = Model(() -> Gurobi.Optimizer(GRB_ENV))
-    set_optimizer_attribute(model, "OutputFlag", 0)
+    # Remplacement de Gurobi par HiGHS
+    model = Model(HiGHS.Optimizer)
+    set_silent(model) # Coupe les logs de manière agnostique
 
     N, E = length(data.nodes), length(data.edges)
     bat_c = [i for i in 1:N if data.nodes[i].has_bat_candidate]

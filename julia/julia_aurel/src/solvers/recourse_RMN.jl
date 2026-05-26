@@ -1,4 +1,4 @@
-using JuMP, Gurobi
+using JuMP, HiGHS
 
 function in_edges(i::Int, data::GridData)
     return [e for e in 1:length(data.edges) if data.edges[e].dst == i]
@@ -14,8 +14,9 @@ function all_incident_edges(i::Int, data::GridData)
 end
 
 function solve_subproblem(data::GridData, sc, x_bat_v, x_batE_v, x_gen_v, x_pv_v, x_H_v, x_SW_v)
-    model = Model(() -> Gurobi.Optimizer(GRB_ENV))
-    set_optimizer_attribute(model, "OutputFlag", 0)
+    # Remplacement de Gurobi par HiGHS
+    model = Model(HiGHS.Optimizer)
+    set_silent(model)
 
     N = length(data.nodes)
     E = length(data.edges)
@@ -25,7 +26,7 @@ function solve_subproblem(data::GridData, sc, x_bat_v, x_batE_v, x_gen_v, x_pv_v
     # Capacité maximale physique M (10 MW en kW, selon Table 8 du SOTA)
     M_CAP = 10000.0 
 
-    # --- VARIABLES RELACHEES ---
+    # --- VARIABLES RELACHEES (Continuous Dispatch Validé) ---
     @variable(model, 0.0 <= y[1:N] <= 1.0)
     @variable(model, 0.0 <= z[1:E] <= 1.0)
     @variable(model, 0.0 <= w[1:E] <= 1.0)
