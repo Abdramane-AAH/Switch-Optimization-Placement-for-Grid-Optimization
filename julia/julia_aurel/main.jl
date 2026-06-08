@@ -3,7 +3,8 @@ using Distributed
 
 # 1. Initialisation du Cluster
 if nworkers() == 1
-    addprocs(Sys.CPU_THREADS - 1) 
+    # Remplace Sys.CPU_THREADS - 1 par un petit nombre fixe
+    addprocs(4) 
 end
 
 println("Démarrage de l'Usine avec $(nworkers()) workers.")
@@ -35,7 +36,7 @@ function run_pipeline(nodes_path, edges_path, scenarios_path)
     raw_scenarios = load_raw_scenarios(scenarios_path)
     
     # Étape B : Optimisation Globale (Cross-Entropy)
-    best_config, macro_solution, final_super_nodes = run_cross_entropy(nodes_df, edges_df, raw_scenarios, k=20, G=5)
+    best_config, macro_solution, final_super_nodes = run_cross_entropy(nodes_df, edges_df, raw_scenarios, k=10, G=3)
     
     # Étape C : Sauvegarde Macro
     export_macro_solution(macro_solution, final_super_nodes, best_config, "data/processed/optimal_macro.json")
@@ -50,4 +51,4 @@ function run_pipeline(nodes_path, edges_path, scenarios_path)
 end
 
 # Exécution
-@time run_pipeline("data/raw/nodes.csv", "data/raw/edges.csv", "data/raw/scenarios.json")
+@time run_pipeline("julia/julia_aurel/data/raw/nodes.csv", "julia/julia_aurel/data/raw/edges.csv", "julia/julia_aurel/data/raw/scenarios.json")
