@@ -58,3 +58,39 @@ function export_macro_solution(solution, super_nodes, config, filepath::String)
         JSON3.write(f, output)
     end
 end
+
+
+using CSV, DataFrames, JSON3
+
+"""
+Charge le fichier des nœuds sous forme de DataFrame.
+"""
+function load_nodes(path::String)
+    if !isfile(path)
+        error("Fichier introuvable : $path")
+    end
+    return CSV.read(path, DataFrame)
+end
+
+"""
+Charge le fichier des arêtes sous forme de DataFrame.
+"""
+function load_edges(path::String)
+    if !isfile(path)
+        error("Fichier introuvable : $path")
+    end
+    return CSV.read(path, DataFrame)
+end
+
+"""
+Charge les scénarios stochastiques depuis le JSON.
+Retourne un objet JSON3 (tableau d'objets) itérable.
+"""
+function load_raw_scenarios(path::String)
+    if !isfile(path)
+        error("Fichier introuvable : $path")
+    end
+    json_string = read(path, String)
+    return JSON3.read(json_string)
+end
+
