@@ -1,16 +1,16 @@
 using JuMP, HiGHS
 
 function in_edges(i::Int, data::GridData)
-    return [e for e in 1:length(data.edges) if data.edges[e].dst == i]
+    return [e for e in 1:length(data.edges) if data.edges[e].target == i]
 end
 
 function out_edges(i::Int, data::GridData)
-    return [e for e in 1:length(data.edges) if data.edges[e].src == i]
+    return [e for e in 1:length(data.edges) if data.edges[e].source == i]
 end
 
 function all_incident_edges(i::Int, data::GridData)
     return [e for e in 1:length(data.edges)
-            if data.edges[e].src == i || data.edges[e].dst == i]
+            if data.edges[e].source == i || data.edges[e].target == i]
 end
 
 function solve_subproblem(data::GridData, sc, x_bat_v, x_batE_v, x_gen_v, x_pv_v, x_H_v, x_SW_v)
@@ -51,8 +51,8 @@ function solve_subproblem(data::GridData, sc, x_bat_v, x_batE_v, x_gen_v, x_pv_v
     @constraint(model, c_harden[e=1:E], w[e] <= sc.edge_status[e] + x_H_v[e])
     
     @constraint(model, c_wz[e=1:E], w[e] <= z[e])
-    @constraint(model, c_wsrc[e=1:E], w[e] <= y[data.edges[e].src])
-    @constraint(model, c_wdst[e=1:E], w[e] <= y[data.edges[e].dst])
+    @constraint(model, c_wsrc[e=1:E], w[e] <= y[data.edges[e].source])
+    @constraint(model, c_wdst[e=1:E], w[e] <= y[data.edges[e].target])
     @constraint(model, c_dispatch[i=1:N], v[i] <= y[i] * sc.node_status[i])
 
     # --- CONTRAINTES DE GENERATION ---
@@ -65,9 +65,12 @@ function solve_subproblem(data::GridData, sc, x_bat_v, x_batE_v, x_gen_v, x_pv_v
     @constraint(model, c_pv[i=1:N],      g_pv[i]  <= get(x_pv_v, i, 0.0))
 
     # 2. Le lien strict avec la topologie locale (Eq 16 : Physique)
-    @constraint(model, [i=1:N], g_bat[i] <= M_CAP * y[i] * sc.node_status[i])
-    @constraint(model, [i=1:N], g_gen[i] <= M_CAP * y[i] * sc.node_status[i])
-    @constraint(model, [i=1:N], g_pv[i]  <= M_CAP * get(sc.pv_availability, i, 0.0) * y[i] * sc.node_status[i])
+    # @constraint(model, [i=1:N], g_bat[i] <= M_CAP * y[i] * sc.node_status[i])
+    # @constraint(model, [i=1:N], g_gen[i] <= M_CAP * y[i] * sc.node_status[i])
+    # @constraint(model, [i=1:N], g_pv[i]  <= M_CAP * get(sc.pv_availability, i, 0.0) * y[i] * sc.node_status[i])
+
+    @constraint(model, [i=1:N], g_pv[i]  <= M_CAP * y[i] * sc.node_status[i])
+
 
     # --- CONTRAINTES DE FLUX ---
     @constraint(model, c_fpos[e=1:E], f[e] <=  data.edges[e].capacity * w[e])
