@@ -49,8 +49,8 @@ from base_handler import Handler
 
 
 _DEFAULT_LINE_FAILURE_RATE      = 0.05
-_DEFAULT_NODE_FAILURE_PROB      = 0.01
-_DEFAULT_SUBSTATION_FAILURE_PROB = 0.005
+_DEFAULT_NODE_FAILURE_PROB      = 0.05
+_DEFAULT_SUBSTATION_FAILURE_PROB = 0.05
 _DEFAULT_SCENARIO_DURATION_H    = 6
 
 
@@ -67,7 +67,7 @@ class MTBFScenarioGenerator(Handler):
 
     def __init__(
         self,
-        n_scenarios: int = 200,
+        n_scenarios: int = 20,
         line_failure_rate: float = _DEFAULT_LINE_FAILURE_RATE,
         node_failure_prob: float = _DEFAULT_NODE_FAILURE_PROB,
         substation_failure_prob: float = _DEFAULT_SUBSTATION_FAILURE_PROB,

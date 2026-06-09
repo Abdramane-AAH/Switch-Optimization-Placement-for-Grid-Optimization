@@ -59,7 +59,7 @@ _DURATION_DISTRIBUTIONS = {
 
 _LINE_FAILURE_PROBABILITY       = 0.05
 _NODE_FAILURE_PROBABILITY       = 0.05
-_SUBSTATION_FAILURE_PROBABILITY = 0.50
+_SUBSTATION_FAILURE_PROBABILITY = 0.005
 _TOTAL_HOURS_PER_YEAR           = 8760
 
 
@@ -73,7 +73,7 @@ class ArticleScenarioGenerator(Handler):
 
     def __init__(
         self,
-        n_scenarios: int = 50,
+        n_scenarios: int = 20,
         duration_profile: str = "medium",
         random_seed: int = 42,
     ):
