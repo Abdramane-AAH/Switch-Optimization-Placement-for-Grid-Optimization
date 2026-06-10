@@ -1,0 +1,6 @@
+node_id,demand_kW,cost_Wi,has_bat_candidate,has_gen_candidate,has_pv_candidate,max_pv_kW,is_root
+1,0.0,0.0,0,0,0,0.0,1
+2,0.0,0.0,1,1,1,0.0,0
+3,160.0,0.695652,1,1,1,0.0,0
+4,0.0,0.0,1,1,1,0.0,0
+5,230.0,1.0,1,1,1,0.0,0
