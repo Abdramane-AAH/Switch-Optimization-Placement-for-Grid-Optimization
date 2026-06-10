@@ -94,3 +94,19 @@ function load_raw_scenarios(path::String)
     return JSON3.read(json_string)
 end
 
+"""
+Sauvegarde la solution physique finale (Plan d'investissement au niveau des nœuds originaux).
+"""
+function export_physical_plan(plan, filepath::String)
+    # Création du dossier cible s'il n'existe pas
+    dir = dirname(filepath)
+    if !isdir(dir)
+        mkpath(dir)
+    end
+    
+    # Écriture du dictionnaire/NamedTuple en JSON
+    open(filepath, "w") do f
+        JSON3.write(f, plan)
+    end
+    println("Log: Plan physique sauvegardé avec succès dans $filepath")
+end
