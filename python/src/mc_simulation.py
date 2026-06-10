@@ -184,8 +184,7 @@ class MTBFScenarioGenerator(Handler):
         node_energy = {}
         for node in nodes:
             base_demand_kw = graph.nodes[node].get("demand_kw", 0.0)
-            variation_factor = float(np.clip(rng.normal(1.0, 0.1), 0.0, None))
             node_energy[node] = float(
-                base_demand_kw * self.scenario_duration_h * variation_factor
+                base_demand_kw * self.scenario_duration_h
             )
         return node_energy
