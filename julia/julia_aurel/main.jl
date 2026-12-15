@@ -76,7 +76,7 @@ function run_pipeline(nodes_path, edges_path, scenarios_path)
         physical_plan = run_benders(grid_data, raw_scenarios, max_iter=50, tol=1e-4)
         
         # Étape E : Sauvegarde Directe
-        export_physical_plan(physical_plan, "data/final/physical_plan_5N_100S.json")
+        export_physical_plan(physical_plan, "data/final/physical_plan_13N_100S.json")
         
     else
         println("Log: Graphe complexe ($num_nodes nœuds). Lancement des heuristiques de réduction.")
@@ -91,11 +91,11 @@ function run_pipeline(nodes_path, edges_path, scenarios_path)
         physical_plan = run_hierarchical_unzipping(macro_solution, final_super_nodes, nodes_df, edges_df, raw_scenarios)
         
         # Étape E : Sauvegarde Finale
-        export_physical_plan(physical_plan, "data/final/physical_plan_5N_100S.json")
+        export_physical_plan(physical_plan, "data/final/rien.json")
     end
     
     println("Pipeline terminé avec succès.")
 end
 
 # Exécution
-@time run_pipeline("julia/julia_aurel/data/raw/5N-100S/nodes.csv", "julia/julia_aurel/data/raw/5N-100S/edges.csv", "julia/julia_aurel/data/raw/5N-100S/scenarios.json")
+@time run_pipeline("julia/julia_aurel/data/raw/13N-100S/nodes.csv", "julia/julia_aurel/data/raw/13N-100S/edges.csv", "julia/julia_aurel/data/raw/13N-100S/scenarios.json")
