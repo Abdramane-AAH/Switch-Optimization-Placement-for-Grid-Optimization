@@ -16,6 +16,7 @@ Manifest.toml
 .vscode/
 .idea/
 *.DS_Store
+*.DS_Store
 
 /julia/manifest.toml
 /julia/scratch/
