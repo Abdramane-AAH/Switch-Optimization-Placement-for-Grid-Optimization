@@ -1,33 +1,43 @@
 """
-Étage 0.5 : Projection Linéaire des Scénarios (Common Random Numbers).
-Prend la matrice d'Abder (brute) et l'écrase sur la topologie fraîchement réduite.
+Common Random Numbers (CRN) scenario projection onto a contracted topology.
+For each super-node, computes the surviving load fraction in [0, 1] so that
+1-node zones preserve exact binary status while aggregated zones cap servable
+demand to surviving physical nodes.
 """
-function project_scenarios(raw_scenarios, zones::Vector{Vector{Int}}, valid_edges_mask::Vector{Int})
+function project_scenarios(
+    raw_scenarios,
+    zones::Vector{Vector{Int}},
+    valid_edges_mask::Vector{Int}
+)
     num_super_nodes = length(zones)
-    reduced_scenarios = []
-    
-    for raw_scen in raw_scenarios
-        super_demands = zeros(num_super_nodes)
-        
-        # 1. Écrasement Nodal : La demande du Super-Nœud est la somme des demandes 
-        # des nœuds physiques qui le composent, multipliée par leur état de survie (0 ou 1).
+    reduced_scenarios = Vector{NamedTuple{(:node_status, :edge_status), Tuple{Vector{Float64}, Vector{Float64}}}}(
+        undef, length(raw_scenarios)
+    )
+
+    for (k, raw_scen) in enumerate(raw_scenarios)
+        n_status  = raw_scen.node_status
+        e_status  = raw_scen.edge_status
+        n_demands = hasproperty(raw_scen, :node_demands_kW) ? raw_scen.node_demands_kW : Float64[]
+        has_demands = !isempty(n_demands)
+
+        super_status = zeros(Float64, num_super_nodes)
         for (super_id, zone) in enumerate(zones)
-            super_demands[super_id] = sum(
-                raw_scen.node_demands_kW[node] * raw_scen.node_failures[node] 
-                for node in zone
-            )
+            if length(zone) == 1
+                super_status[super_id] = Float64(n_status[zone[1]])
+            else
+                total_d = has_demands ? sum(Float64(n_demands[node]) for node in zone) : 0.0
+                if total_d > 0.0
+                    surv_d = sum(Float64(n_demands[node]) * Float64(n_status[node]) for node in zone)
+                    super_status[super_id] = clamp(surv_d / total_d, 0.0, 1.0)
+                else
+                    super_status[super_id] = sum(Float64(n_status[node]) for node in zone) / length(zone)
+                end
+            end
         end
-        
-        # 2. Filtrage Arêtes : On ne conserve que les états de panne des arêtes 
-        # qui ont été élevées au rang de ReducedEdge par la configuration actuelle.
-        reduced_edge_failures = raw_scen.edge_failures[valid_edges_mask]
-        
-        # Le format exact attendu par le Subproblem de Maxime
-        push!(reduced_scenarios, (
-            node_status = super_demands, # Note : Maxime devra adapter recourse_RMN pour utiliser directement cette demande pondérée
-            edge_status = reduced_edge_failures
-        ))
+
+        reduced_edge_status = isempty(valid_edges_mask) ? Float64[] : Float64.(e_status[valid_edges_mask])
+        reduced_scenarios[k] = (node_status = super_status, edge_status = reduced_edge_status)
     end
-    
+
     return reduced_scenarios
 end

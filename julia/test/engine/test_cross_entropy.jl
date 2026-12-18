@@ -1,85 +1,63 @@
-using Test
-using DataFrames
-using Graphs
-using Distributed
+@testset "Edge bridge criticality scoring" begin
+    nodes = DataFrame(
+        node_id = [1, 2, 3],
+        demand_kW = [10.0, 20.0, 30.0],
+        cost_Wi = [1.0, 1.0, 1.0]
+    )
 
-# 1. Importation du code source à tester
-include("../../src/engine/cross_entropy.jl")
+    edges_tree = DataFrame(edge_id = [1, 2], source = [1, 2], target = [2, 3])
+    scored_tree = calculate_edge_scores!(nodes, copy(edges_tree))
+    @test scored_tree.score == [10.0, 30.0]
 
-# 2. Le "Mock" Absolu : On simule le solveur lourd de Maxime
-# Pour tester la parallélisation sans Gurobi, on redéfinit une fausse fonction d'évaluation
-# directement dans l'espace de nom (namespace) du test.
-function evaluate_single_configuration(config, nodes_df, edges_df, raw_scenarios)
-    # Règle factice : 
-    # - Si la config est vide [0,0,0], ça pète (Inf).
-    # - Si la config est pleine [1,1,1], ça coûte 500.
-    # - Sinon, ça coûte 1000.
-    if sum(config) == 0
-        return Inf
-    elseif sum(config) == length(config)
-        return 500.0
-    else
-        return 1000.0
-    end
+    edges_cycle = DataFrame(edge_id = [1, 2, 3], source = [1, 2, 3], target = [2, 3, 1])
+    scored_cycle = calculate_edge_scores!(nodes, copy(edges_cycle))
+    @test scored_cycle.score == [60.0, 60.0, 60.0]
 end
 
-@testset "Module ENGINE : Tests Cross-Entropy" begin
+@testset "Batch evaluation & non-finite penalty capping" begin
+    mock_eval = (cfg, n, e, sc) -> isempty(cfg) ? Inf : (length(cfg) == 2 ? 500.0 : 1000.0)
+    results = evaluate_batch_parallel(
+        [[1, 2], Int[], [1]], DataFrame(), DataFrame(), RawScenario[];
+        evaluator = mock_eval
+    )
+    @test results == [500.0, 1e12, 1000.0]
+end
 
-    @testset "Calcul des Scores d'Arêtes (Théorie des Graphes)" begin
-        # ARRANGE : Création d'un graphe miniature en RAM
-        # 3 Nœuds avec des valeurs (Demande * Coût) très distinctes
-        nodes = DataFrame(
-            id = [1, 2, 3],
-            demand_kW = [10.0, 20.0, 30.0],
-            cost_Wi = [1.0, 1.0, 1.0] # Valeurs : N1=10, N2=20, N3=30. Total = 60.
-        )
+@testset "Cross-Entropy convergence with deterministic seed" begin
+    nodes_df = DataFrame(
+        node_id = [1, 2, 3],
+        demand_kW = [0.0, 50.0, 100.0],
+        cost_Wi = [0.0, 1.0, 2.0],
+        is_root = [1, 0, 0],
+        has_bat_candidate = [0, 1, 1],
+        has_gen_candidate = [0, 1, 1],
+        has_pv_candidate = [0, 0, 0],
+        max_pv_kW = [0.0, 0.0, 0.0]
+    )
+    edges_df = DataFrame(
+        edge_id = [1, 2],
+        source = [1, 2],
+        target = [2, 3],
+        length_km = [1.0, 1.0],
+        capacity = [500.0, 500.0],
+        has_switch_candidate = [1, 1]
+    )
+    raw_sc = [RawScenario([1.0, 1.0, 1.0], [1.0, 0.0], [0.0, 50.0, 100.0])]
 
-        # Cas A : Réseau en Ligne (Arbre) -> 1 -- 2 -- 3
-        # Couper 1-2 isole {1} (val 10) et {2,3} (val 50) -> min(10,50) = 10
-        # Couper 2-3 isole {1,2} (val 30) et {3} (val 30) -> min(30,30) = 30
-        edges_tree = DataFrame(source = [1, 2], target = [2, 3])
+    # Prefer placing switch on edge 2
+    mock_eval = (cfg, n, e, sc) -> (2 in cfg ? 10.0 : 100.0) + (1 in cfg ? 5.0 : 0.0)
+    mock_solver = (data, sc; max_iter = 50, tol = 1e-4) -> (
+        LB = 10.0, UB = 10.0, x_R_bat = Dict{Int, Float64}(), x_R_gen = Dict{Int, Float64}()
+    )
 
-        # Cas B : Réseau en Boucle (Cycle) -> 1 -- 2 -- 3 -- 1
-        # Couper n'importe quelle arête ne casse pas la connectivité du graphe.
-        # Le score doit être égal à la valeur totale du réseau (60).
-        edges_cycle = DataFrame(source = [1, 2, 3], target = [2, 3, 1])
-
-        # ACT
-        scored_tree = calculate_edge_scores!(copy(nodes), edges_tree)
-        scored_cycle = calculate_edge_scores!(copy(nodes), edges_cycle)
-
-        # ASSERT : Vérification des Mathématiques
-        # 1. Le graphe en ligne (Les ponts)
-        @test hasproperty(scored_tree, :score) # La colonne a-t-elle été créée ?
-        @test scored_tree.score[1] == 10.0     # Score de l'arête 1-2
-        @test scored_tree.score[2] == 30.0     # Score de l'arête 2-3
-
-        # 2. Le graphe cyclique (La résilience parfaite)
-        @test scored_cycle.score[1] == 60.0
-        @test scored_cycle.score[2] == 60.0
-        @test scored_cycle.score[3] == 60.0
-    end
-
-    @testset "Évaluation Parallèle par Batch (Remplacement des Inf)" begin
-        # ARRANGE
-        # On invente un batch de 3 vecteurs d'investissement X
-        batch = [
-            [1, 1, 1], # Devrait renvoyer 500
-            [0, 0, 0], # Devrait renvoyer Inf (capé à 1e12)
-            [1, 0, 0]  # Devrait renvoyer 1000
-        ]
-        
-        # On passe des DataFrames vides car notre mock `evaluate_single_configuration` s'en fout
-        dummy_df = DataFrame() 
-        dummy_scenarios = []
-
-        # ACT
-        results = evaluate_batch_parallel(batch, dummy_df, dummy_df, dummy_scenarios)
-
-        # ASSERT
-        @test length(results) == 3
-        @test results[1] == 500.0
-        @test results[2] == 1e12  # Le remplacement a-t-il bien fonctionné ?
-        @test results[3] == 1000.0
-    end
+    best_cfg, macro_sol, super_nodes = run_cross_entropy(
+        nodes_df, edges_df, raw_sc;
+        k = 8, G = 4, seed = 42,
+        evaluator = mock_eval,
+        solver = mock_solver,
+        verbose = false
+    )
+    @test best_cfg == [2]
+    @test macro_sol.UB == 10.0
+    @test length(super_nodes) == 2
 end

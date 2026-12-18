@@ -1,82 +1,83 @@
-using Graphs, DataFrames
-
 """
-Étage 1 : Réducteur Topologique Déterministe.
-100% en RAM. Zéro stochastique. Zéro lecture disque.
+Stage 1: Deterministic topological graph contraction.
+Contracts unswitched connected components into `SuperNode` aggregates while
+conserving total demand, demand-weighted criticality (`sum(d_i * W_i)`), and
+candidate resource availability.
 """
 function reduce_topology(nodes_df::DataFrame, edges_df::DataFrame, config_edge_ids::Vector{Int})
     N = nrow(nodes_df)
+    node_ids = Int.(_col(nodes_df, :node_id, :id))
+    node_row = _node_row_map(nodes_df)
+    config_set = Set{Int}(config_edge_ids)
+
     g_fractured = SimpleGraph(N)
-    
-    # --- ETAPE A : La Fracture Guidée ---
+
+    # Step A: Connect nodes iff no candidate switch is placed on the edge
     for row in eachrow(edges_df)
-        # On relie les nœuds SI ET SEULEMENT SI l'heuristique n'a pas placé de switch ici.
-        # Le switch agit comme un point de coupure potentiel.
-        if !(row.edge_id in config_edge_ids)
-            add_edge!(g_fractured, row.source, row.target)
+        if !(Int(row.edge_id) in config_set)
+            add_edge!(g_fractured, node_row[Int(row.source)], node_row[Int(row.target)])
         end
     end
-    
-    # --- ETAPE B : Extraction O(V+E) ---
-    zones = connected_components(g_fractured)
-    num_super_nodes = length(zones)
-    
-    node_to_supernode = zeros(Int, N)
-    for (super_id, zone) in enumerate(zones)
-        for node in zone
-            node_to_supernode[node] = super_id
+
+    # Step B: Connected components in O(V + E)
+    row_zones = connected_components(g_fractured)
+    num_super_nodes = length(row_zones)
+
+    row_to_supernode = zeros(Int, N)
+    zones = Vector{Vector{Int}}(undef, num_super_nodes)
+    for (super_id, rzone) in enumerate(row_zones)
+        zones[super_id] = [node_ids[r] for r in rzone]
+        for r in rzone
+            row_to_supernode[r] = super_id
         end
     end
-    
-    # --- ETAPE C : Agrégation Physique Pure (SOTA Aligned) ---
+
+    # Step C: Exact physical aggregation (conserving sum(demand_kW * cost_Wi))
+    bat_col = _col(nodes_df, :has_bat_candidate, :is_bat_candidate)
+    gen_col = _col(nodes_df, :has_gen_candidate, :is_gen_candidate)
+    pv_col  = _col(nodes_df, :has_pv_candidate,  :is_pv_candidate)
+
     super_nodes = Vector{SuperNode}(undef, num_super_nodes)
-    
-    for (super_id, zone) in enumerate(zones)
-        total_demand = sum(nodes_df.demand_kW[node] for node in zone)
-        total_cost   = sum(nodes_df.cost_Wi[node] for node in zone)
-        
-        # Détection des propriétés physiques de la zone
-        is_root = any(nodes_df.is_root[node] == 1 for node in zone)
-        can_bat = any(nodes_df.is_bat_candidate[node] == 1 for node in zone)
-        can_gen = any(nodes_df.is_gen_candidate[node] == 1 for node in zone)
-        can_pv  = any(nodes_df.is_pv_candidate[node] == 1 for node in zone)
-        max_pv  = sum(nodes_df.max_pv_kW[node] for node in zone)
-        
-        # Instanciation de la structure stricte (SANS probabilités)
+    for (super_id, rzone) in enumerate(row_zones)
+        total_demand = sum(Float64(nodes_df.demand_kW[r]) for r in rzone)
+        weighted_val = sum(Float64(nodes_df.demand_kW[r]) * Float64(nodes_df.cost_Wi[r]) for r in rzone)
+        eff_cost_Wi  = total_demand > 0.0 ? (weighted_val / total_demand) : 0.0
+
+        is_root = any(nodes_df.is_root[r] == 1 for r in rzone)
+        can_bat = any(bat_col[r] == 1 for r in rzone)
+        can_gen = any(gen_col[r] == 1 for r in rzone)
+        can_pv  = any(pv_col[r] == 1 for r in rzone)
+        max_pv  = sum(Float64(nodes_df.max_pv_kW[r]) for r in rzone)
+
         super_nodes[super_id] = SuperNode(
-            super_id, zone, is_root, total_demand, total_cost, 
+            super_id, zones[super_id], is_root,
+            total_demand, eff_cost_Wi,
             can_bat, can_gen, can_pv, max_pv
         )
     end
-    
-    # --- ETAPE D : La Reconnexion et le Masquage ---
+
+    # Step D: Inter-zone macro edges and edge index mask for scenario projection
     reduced_edges = Vector{ReducedEdge}()
-    valid_edges_mask = Int[] # Liste des indices des arêtes survivantes
-    
+    valid_edges_mask = Int[]
+
     for (i, row) in enumerate(eachrow(edges_df))
-        # Si c'est une arête coupée par l'heuristique
-        if row.edge_id in config_edge_ids
-            source_super = node_to_supernode[row.source]
-            target_super = node_to_supernode[row.target]
-            
-            # Et qu'elle traverse vraiment deux zones distinctes
-            if source_super != target_super
+        if Int(row.edge_id) in config_set
+            src_super = row_to_supernode[node_row[Int(row.source)]]
+            dst_super = row_to_supernode[node_row[Int(row.target)]]
+
+            if src_super != dst_super
                 push!(reduced_edges, ReducedEdge(
-                    source_super, 
-                    target_super, 
-                    row.edge_id,
-                    row.length_km, 
-                    row.capacity, 
-                    true # has_switch_candidate implicite
+                    src_super,
+                    dst_super,
+                    Int(row.edge_id),
+                    Float64(row.length_km),
+                    Float64(row.capacity),
+                    true
                 ))
-                # On sauvegarde sa position (l'index de la ligne du DataFrame)
-                # Cela permet à la projection stochastique de savoir quelle panne 
-                # physique correspond à cette ReducedEdge.
                 push!(valid_edges_mask, i)
             end
         end
     end
-    
-    # Renvoie les objets mathématiques ET les clés de traduction pour les scénarios
+
     return super_nodes, reduced_edges, zones, valid_edges_mask
 end

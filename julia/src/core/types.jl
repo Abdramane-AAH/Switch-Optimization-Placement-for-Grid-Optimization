@@ -1,11 +1,11 @@
 """
-Définition des structures de données fondamentales pour l'architecture en RAM.
-Zéro stochastique, 100% topologie et géométrie.
+Core data structures for the in-memory graph contraction and two-stage
+stochastic optimization pipeline (Rossmann, Luedtke & Roald, 2026).
 """
 
 struct SuperNode
     id::Int
-    original_nodes::Vector{Int} # VITAL : Le mapping pour l'Unzipper
+    original_nodes::Vector{Int}
     is_root::Bool
     demand_kW::Float64
     cost_Wi::Float64
@@ -16,15 +16,14 @@ struct SuperNode
 end
 
 struct ReducedEdge
-    source::Int  # Remplace source_super pour matcher avec le reste du code
-    target::Int  # Remplace target_super
+    source::Int
+    target::Int
     original_edge_id::Int
     length_km::Float64
     capacity::Float64
     has_switch_candidate::Bool
 end
 
-# Le conteneur macroscopique
 struct GridData
     nodes::Vector{SuperNode}
     edges::Vector{ReducedEdge}
@@ -37,14 +36,13 @@ struct GridData
     cost_harden_km::Float64
 end
 
-# ==========================================
 """
-Permet d'instancier un GridData uniquement avec la topologie.
-Les coûts et budgets sont injectés automatiquement avec les valeurs SOTA.
+Construct `GridData` from topology using default cost parameters aligned with
+Rossmann et al. (2026), Table 7.
 """
 function GridData(
-    nodes::Vector{SuperNode}, 
-    edges::Vector{ReducedEdge}; # Le point-virgule sépare les arguments obligatoires des arguments optionnels
+    nodes::Vector{SuperNode},
+    edges::Vector{ReducedEdge};
     budget_R::Float64 = 1_000_000.0,
     budget_PV::Float64 = 250_000.0,
     cost_bat_kW::Float64 = 371.0,
@@ -53,19 +51,32 @@ function GridData(
     cost_switch::Float64 = 50_000.0,
     cost_harden_km::Float64 = 1_000_000.0
 )
-    # Appelle la vraie structure en dessous
     return GridData(
-        nodes, edges, 
-        budget_R, budget_PV, 
-        cost_bat_kW, cost_bat_kWh, cost_gen_kW, 
+        nodes, edges,
+        budget_R, budget_PV,
+        cost_bat_kW, cost_bat_kWh, cost_gen_kW,
         cost_switch, cost_harden_km
     )
 end
 
-# Le conteneur d'aléas (Ce que tu reçois d'Abder)
 struct RawScenario
-    node_failures::Vector{Float64} # 1.0 = Survie, 0.0 = Panne
-    edge_failures::Vector{Float64}
+    node_status::Vector{Float64}     # 1.0 = active, 0.0 = outaged
+    edge_status::Vector{Float64}     # 1.0 = active, 0.0 = outaged
     node_demands_kW::Vector{Float64}
-    # pv_factors::Vector{Float64} # À décommenter si le solaire est variable
+end
+
+# Schema-resilient column lookup (supports both `has_*` and `is_*` conventions)
+function _col(df::DataFrame, primary::Symbol, fallback::Symbol)
+    if hasproperty(df, primary)
+        return df[!, primary]
+    elseif hasproperty(df, fallback)
+        return df[!, fallback]
+    else
+        error("DataFrame is missing required column :$primary (or fallback :$fallback)")
+    end
+end
+
+function _node_row_map(nodes_df::DataFrame)
+    ids = _col(nodes_df, :node_id, :id)
+    return Dict{Int, Int}(Int(id) => idx for (idx, id) in enumerate(ids))
 end
