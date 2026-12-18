@@ -1,0 +1,12 @@
+* text=auto eol=lf
+*.jl text eol=lf
+*.py text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+
+data/** linguist-vendored
+julia/data/** linguist-vendored
+*.json linguist-generated=true
+*.csv linguist-generated=true

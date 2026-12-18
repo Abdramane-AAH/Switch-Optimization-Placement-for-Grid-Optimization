@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  julia-tests:
+    name: Julia Engine & HiGHS Benders Tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Julia
+        uses: julia-actions/setup-julia@v2
+        with:
+          version: "1"
+
+      - name: Cache Julia packages
+        uses: julia-actions/cache@v2
+
+      - name: Instantiate environment & run test suite
+        run: julia --project=julia -e 'using Pkg; Pkg.instantiate(); Pkg.test()'
+
+      - name: CLI smoke test (5N-20S)
+        run: julia --project=julia julia/main.jl julia/data/raw/5N-20S
