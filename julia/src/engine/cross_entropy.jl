@@ -1,6 +1,7 @@
 """
 Stage 0: Cross-Entropy meta-heuristic for selecting candidate switch cut edges
-prior to graph contraction.
+prior to graph contraction. Supports optional fixed-cardinality contraction
+(`max_cuts`) to bound the reduced graph size to `<= max_cuts + 1` super-nodes.
 """
 
 function calculate_edge_scores!(nodes_df::DataFrame, edges_df::DataFrame)
@@ -56,15 +57,21 @@ function run_cross_entropy(
     raw_scenarios;
     k::Int = 20,
     G::Int = 5,
+    max_cuts::Union{Int, Nothing} = nothing,
+    budget_R::Float64 = 1_000_000.0,
+    budget_PV::Float64 = 250_000.0,
+    eval_max_iter::Int = 25,
+    final_max_iter::Int = 60,
+    eval_time_limit::Float64 = 15.0,
     rho::Float64 = 0.25,
     alpha::Float64 = 0.8,
     seed::Union{Int, Nothing} = nothing,
-    evaluator = evaluate_single_configuration,
+    evaluator = nothing,
     solver = run_benders,
     verbose::Bool = true
 )
     rng = seed === nothing ? Random.default_rng() : MersenneTwister(seed)
-    verbose && println("Starting Cross-Entropy search (G=$G, k=$k, workers=$(nworkers()))")
+    verbose && println("Starting Cross-Entropy search (G=$G, k=$k, max_cuts=$max_cuts, workers=$(nworkers()))")
 
     scored_edges = calculate_edge_scores!(nodes_df, copy(edges_df))
     sw_flag = _col(scored_edges, :has_switch_candidate, :is_switch_candidate)
@@ -74,6 +81,16 @@ function run_cross_entropy(
     if num_candidates == 0
         verbose && println("Warning: No candidate switch edges found.")
         return Int[], nothing, SuperNode[]
+    end
+
+    eval_fn = if evaluator !== nothing
+        evaluator
+    else
+        (cfg, n, e, sc) -> evaluate_single_configuration(
+            cfg, n, e, sc;
+            budget_R = budget_R, budget_PV = budget_PV,
+            max_iter = eval_max_iter, tol = 1e-3, time_limit = eval_time_limit
+        )
     end
 
     max_score = maximum(candidate_edges.score)
@@ -92,16 +109,28 @@ function run_cross_entropy(
     for g in 1:G
         samples = Vector{Vector{Int}}(undef, k)
         for i in 1:k
-            current_config = Int[]
-            for (j, prob) in enumerate(p)
-                if rand(rng) < prob
-                    push!(current_config, Int(candidate_edges.edge_id[j]))
+            if max_cuts !== nothing
+                m = min(max_cuts, num_candidates)
+                if i == 1 && g == 1
+                    # Always seed generation 1 with the deterministic top-m bridge-criticality edges
+                    top_idx = sortperm(candidate_edges.score; rev = true)[1:m]
+                    samples[i] = Int.(candidate_edges.edge_id[top_idx])
+                else
+                    sampled_idx = sample(rng, 1:num_candidates, Weights(p), m; replace = false)
+                    samples[i] = Int.(candidate_edges.edge_id[sampled_idx])
                 end
+            else
+                current_config = Int[]
+                for (j, prob) in enumerate(p)
+                    if rand(rng) < prob
+                        push!(current_config, Int(candidate_edges.edge_id[j]))
+                    end
+                end
+                samples[i] = current_config
             end
-            samples[i] = current_config
         end
 
-        costs = evaluate_batch_parallel(samples, nodes_df, scored_edges, raw_scenarios; evaluator = evaluator)
+        costs = evaluate_batch_parallel(samples, nodes_df, scored_edges, raw_scenarios; evaluator = eval_fn)
 
         sorted_indices = sortperm(costs)
         elite_indices = sorted_indices[1:num_elites]
@@ -130,8 +159,12 @@ function run_cross_entropy(
 
     final_super_nodes, final_reduced_edges, zones, mask = reduce_topology(nodes_df, scored_edges, best_config_ids)
     final_scenarios = project_scenarios(raw_scenarios, zones, mask)
-    final_data = GridData(final_super_nodes, final_reduced_edges)
-    macro_solution = solver(final_data, final_scenarios; max_iter = 50, tol = 1e-4)
+    final_data = GridData(final_super_nodes, final_reduced_edges; budget_R = budget_R, budget_PV = budget_PV)
+    macro_solution = if solver === run_benders
+        solver(final_data, final_scenarios; max_iter = final_max_iter, tol = 1e-4)
+    else
+        solver(final_data, final_scenarios; max_iter = final_max_iter, tol = 1e-4)
+    end
 
     return best_config_ids, macro_solution, final_super_nodes
 end

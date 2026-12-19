@@ -1,7 +1,8 @@
 """
 First-stage investment master problem (IM_N) solved via Benders decomposition
-using HiGHS. Minimizes expected weighted load shed subject to resilience and PV
-investment budgets (Eq. 30a-30i, Rossmann et al., 2026).
+using HiGHS with persistent warm-started second-stage LP subproblems.
+Minimizes expected weighted load shed subject to resilience and PV investment
+budgets (Eq. 30a-30i, Rossmann et al., 2026).
 """
 
 function build_master_problem(data::GridData)
@@ -37,10 +38,22 @@ function build_master_problem(data::GridData)
     return model, x_bat_kW, x_bat_kWh, x_gen_kW, x_pv_kW, x_H, x_SW_src, x_SW_dst, theta
 end
 
-function run_benders(data::GridData, scenarios; max_iter::Int = 50, tol::Float64 = 1e-4, verbose::Bool = false)
+function run_benders(
+    data::GridData,
+    scenarios;
+    max_iter::Int = 50,
+    tol::Float64 = 1e-4,
+    time_limit::Float64 = Inf,
+    verbose::Bool = false
+)
+    t_start = time()
     master, x_bat, x_batE, x_gen, x_pv, x_H, x_SW_src, x_SW_dst, theta = build_master_problem(data)
     K = length(scenarios)
     K > 0 || error("scenarios must be non-empty")
+
+    # Build persistent scenario subproblem pool once (warm-started across iterations)
+    in_adj, out_adj = _build_adjacency(data)
+    caches = [build_subproblem_cache(data, sc; in_adj = in_adj, out_adj = out_adj) for sc in scenarios]
 
     ids_bat = collect(axes(x_bat, 1))
     ids_gen = collect(axes(x_gen, 1))
@@ -62,10 +75,21 @@ function run_benders(data::GridData, scenarios; max_iter::Int = 50, tol::Float64
     best_H      = zeros(Float64, length(ids_H))
 
     for iter in 1:max_iter
+        elapsed = time() - t_start
+        if isfinite(time_limit)
+            rem = time_limit - elapsed
+            if rem <= 0.1
+                verbose && println("Benders time limit reached ($(round(elapsed, digits=1))s).")
+                break
+            end
+            set_optimizer_attribute(master, "time_limit", max(0.5, rem))
+        end
+
         iters = iter
         optimize!(master)
-        if termination_status(master) != MOI.OPTIMAL
-            @warn "Master problem status: $(termination_status(master))"
+        status = termination_status(master)
+        if status != MOI.OPTIMAL && !has_values(master)
+            @warn "Master problem status: $status"
             break
         end
 
@@ -87,8 +111,8 @@ function run_benders(data::GridData, scenarios; max_iter::Int = 50, tol::Float64
         g_SW_dst  = Dict{Int, Float64}(e => 0.0 for e in ids_sw)
 
         sub_failed = false
-        for sc in scenarios
-            res = solve_subproblem(data, sc, v_bat, v_batE, v_gen, v_pv, v_H, v_SW_src, v_SW_dst)
+        for cache in caches
+            res = solve_subproblem!(cache, v_bat, v_batE, v_gen, v_pv, v_H, v_SW_src, v_SW_dst)
             if !isfinite(res.obj)
                 sub_failed = true
                 break
@@ -116,7 +140,10 @@ function run_benders(data::GridData, scenarios; max_iter::Int = 50, tol::Float64
 
         sub_failed && break
 
-        LB = value(theta)
+        if status == MOI.OPTIMAL
+            LB = max(LB, value(theta))
+        end
+
         if total_obj < best_UB
             best_UB     = total_obj
             best_bat    = v_bat
@@ -147,6 +174,10 @@ function run_benders(data::GridData, scenarios; max_iter::Int = 50, tol::Float64
             sum(g_SW_src[e]  * (x_SW_src[e] - v_SW_src[e]) for e in ids_sw;  init = 0.0) +
             sum(g_SW_dst[e]  * (x_SW_dst[e] - v_SW_dst[e]) for e in ids_sw;  init = 0.0)
         )
+
+        if isfinite(time_limit) && (time() - t_start) >= time_limit
+            break
+        end
     end
 
     return (
@@ -154,6 +185,7 @@ function run_benders(data::GridData, scenarios; max_iter::Int = 50, tol::Float64
         UB         = best_UB,
         converged  = converged,
         iterations = iters,
+        runtime_s  = time() - t_start,
         x_R_bat    = best_bat,
         x_R_batE   = best_batE,
         x_R_gen    = best_gen,
