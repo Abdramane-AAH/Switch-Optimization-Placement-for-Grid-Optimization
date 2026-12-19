@@ -12,14 +12,12 @@ function reduce_topology(nodes_df::DataFrame, edges_df::DataFrame, config_edge_i
 
     g_fractured = SimpleGraph(N)
 
-    # Step A: Connect nodes iff no candidate switch is placed on the edge
     for row in eachrow(edges_df)
         if !(Int(row.edge_id) in config_set)
             add_edge!(g_fractured, node_row[Int(row.source)], node_row[Int(row.target)])
         end
     end
 
-    # Step B: Connected components in O(V + E)
     row_zones = connected_components(g_fractured)
     num_super_nodes = length(row_zones)
 
@@ -32,7 +30,6 @@ function reduce_topology(nodes_df::DataFrame, edges_df::DataFrame, config_edge_i
         end
     end
 
-    # Step C: Exact physical aggregation (conserving sum(demand_kW * cost_Wi))
     bat_col = _col(nodes_df, :has_bat_candidate, :is_bat_candidate)
     gen_col = _col(nodes_df, :has_gen_candidate, :is_gen_candidate)
     pv_col  = _col(nodes_df, :has_pv_candidate,  :is_pv_candidate)
@@ -56,7 +53,6 @@ function reduce_topology(nodes_df::DataFrame, edges_df::DataFrame, config_edge_i
         )
     end
 
-    # Step D: Inter-zone macro edges and edge index mask for scenario projection
     reduced_edges = Vector{ReducedEdge}()
     valid_edges_mask = Int[]
 
@@ -80,4 +76,27 @@ function reduce_topology(nodes_df::DataFrame, edges_df::DataFrame, config_edge_i
     end
 
     return super_nodes, reduced_edges, zones, valid_edges_mask
+end
+
+"""
+Return, for each super-node zone, the row indices in `edges_df` of physical
+lines whose both endpoints lie inside that zone (internal unswitched lines).
+"""
+function extract_internal_edges(edges_df::DataFrame, zones::Vector{Vector{Int}})
+    node_to_zone = Dict{Int, Int}()
+    for (z_id, zone) in enumerate(zones)
+        for nid in zone
+            node_to_zone[nid] = z_id
+        end
+    end
+
+    internal = [Int[] for _ in 1:length(zones)]
+    for (i, row) in enumerate(eachrow(edges_df))
+        z_src = get(node_to_zone, Int(row.source), 0)
+        z_dst = get(node_to_zone, Int(row.target), 0)
+        if z_src > 0 && z_src == z_dst
+            push!(internal[z_src], i)
+        end
+    end
+    return internal
 end
