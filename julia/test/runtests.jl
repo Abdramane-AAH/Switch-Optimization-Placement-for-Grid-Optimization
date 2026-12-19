@@ -22,5 +22,6 @@ using GridOptimization
     @testset "Solvers (Unzipper & HiGHS Benders Integration)" begin
         include("solvers/test_unzipper.jl")
         include("solvers/test_benders_integration.jl")
+        include("solvers/test_benders_exactness.jl")
     end
 end
