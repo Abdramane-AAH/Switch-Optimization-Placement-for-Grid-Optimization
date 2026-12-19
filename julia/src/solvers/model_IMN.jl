@@ -32,6 +32,8 @@ function build_master_problem(data::GridData)
     @constraint(model, sum(x_pv_kW[i] for i in pv_c; init = 0.0) <= data.budget_PV)
     @constraint(model, [i = pv_c], x_pv_kW[i] <= data.nodes[i].max_pv_kW)
     @constraint(model, invest_R <= data.budget_R)
+    # Eliminate Benders dual degeneracy between identical single-period kW/kWh bounds
+    @constraint(model, [i = bat_c], x_bat_kWh[i] == x_bat_kW[i])
 
     @objective(model, Min, theta)
 

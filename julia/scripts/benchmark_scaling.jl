@@ -265,6 +265,14 @@ function main()
             open(joinpath(results_dir, "pipeline_snapshot.json"), "w") do f
                 JSON3.write(f, snap)
             end
+                        tot_bat = round(sum(values(pipe.phys_sol.x_R_bat)); digits = 1)
+            tot_gen = round(sum(values(pipe.phys_sol.x_R_gen)); digits = 1)
+            tot_pv  = round(sum(values(pipe.phys_sol.x_R_pv));  digits = 1)
+            n_bat_buses = count(>(0.1), values(pipe.phys_sol.x_R_bat))
+            n_gen_buses = count(>(0.1), values(pipe.phys_sol.x_R_gen))
+            n_sw_lines  = count(i -> get(pipe.phys_sol.x_SW_src, i, 0.0) > 0.5 || get(pipe.phys_sol.x_SW_dst, i, 0.0) > 0.5, 1:nrow(edges_df))
+            n_hard      = count(>(0.5), pipe.phys_sol.x_H)
+            println("   -> N=60 Portfolio Mix: Bat=$(tot_bat) kW ($(n_bat_buses) buses) | Gen=$(tot_gen) kW ($(n_gen_buses) buses) | PV=$(tot_pv) kW | Switches=$(n_sw_lines) lines | Hardened=$(n_hard) lines")
             snapshot_saved = true
         end
     end
