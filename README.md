@@ -1,6 +1,6 @@
 # Dynamic Microgrid Resilience Optimization (`GridOptimization`)
 
-[![CI](https://github.com/Abdramane-AAH/Switch-Optimization-Placement-for-Grid-Optimization/actions/workflows/ci.yml/badge.svg)](https://github.com/Abdramane-AAH/Switch-Optimization-Placement-for-Grid-Optimization/actions/workflows/ci.yml)
+[![CI](https://github.com/GridSwitch-Lab/GridOptimization/actions/workflows/ci.yml/badge.svg)](https://github.com/GridSwitch-Lab/GridOptimization/actions/workflows/ci.yml)
 ![Julia](https://img.shields.io/badge/Julia-1.10+-9558B2?logo=julia&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)
 ![Solver](https://img.shields.io/badge/Solver-HiGHS%20(Open--Source)-0F766E)
