@@ -2,7 +2,8 @@
 Stage 2: Hierarchical Smart Unzipper.
 Disaggregates macro-level DER, switch, and hardening decisions back onto
 physical buses and edges by solving a budget-constrained local two-stage
-stochastic program on each funded multi-node super-node.
+stochastic program on each funded multi-node super-node (allowing local
+sectionalizing switches, batteries, generators, and hardening).
 """
 function run_hierarchical_unzipping(
     macro_solution,
@@ -25,6 +26,7 @@ function run_hierarchical_unzipping(
     bat_col  = _col(nodes_df, :has_bat_candidate, :is_bat_candidate)
     gen_col  = _col(nodes_df, :has_gen_candidate, :is_gen_candidate)
     pv_col   = _col(nodes_df, :has_pv_candidate,  :is_pv_candidate)
+    sw_col   = _col(edges_df, :has_switch_candidate, :is_switch_candidate)
 
     for sn in super_nodes
         allocated_bat  = get(macro_solution.x_R_bat, sn.id, 0.0)
@@ -92,7 +94,7 @@ function run_hierarchical_unzipping(
                         Int(row.edge_id),
                         Float64(row.length_km),
                         Float64(row.capacity),
-                        false
+                        sw_col[i] == 1
                     ))
                     push!(valid_local_edges_mask, i)
                 end
@@ -137,6 +139,21 @@ function run_hierarchical_unzipping(
                         "type"        => "Generator",
                         "capacity_kW" => round(gen_val, digits = 2)
                     ))
+                end
+            end
+
+            if hasproperty(local_solution, :x_SW_src) && hasproperty(local_solution, :x_SW_dst)
+                for (e_idx, edge) in enumerate(local_edges)
+                    sw_s = get(local_solution.x_SW_src, e_idx, 0.0)
+                    sw_d = get(local_solution.x_SW_dst, e_idx, 0.0)
+                    if sw_s > 0.5 || sw_d > 0.5
+                        push!(physical_investments, Dict{String, Any}(
+                            "edge_id" => edge.original_edge_id,
+                            "type"    => "Switch",
+                            "sw_src"  => round(sw_s, digits = 1),
+                            "sw_dst"  => round(sw_d, digits = 1)
+                        ))
+                    end
                 end
             end
 
@@ -199,6 +216,10 @@ function reconstruct_physical_solution(
         elseif inv["type"] == "Generator"
             r = node_row[Int(inv["node_id"])]
             x_R_gen[r]  += Float64(inv["capacity_kW"])
+        elseif inv["type"] == "Switch"
+            phys_e = edge_id_to_row[Int(inv["edge_id"])]
+            x_SW_src[phys_e] = max(x_SW_src[phys_e], Float64(inv["sw_src"]))
+            x_SW_dst[phys_e] = max(x_SW_dst[phys_e], Float64(inv["sw_dst"]))
         elseif inv["type"] == "Hardening"
             phys_e = edge_id_to_row[Int(inv["edge_id"])]
             x_H[phys_e] = 1.0
@@ -221,10 +242,10 @@ function reconstruct_physical_solution(
     for (red_idx, red_edge) in enumerate(reduced_edges)
         phys_e = edge_id_to_row[red_edge.original_edge_id]
         if hasproperty(macro_solution, :x_SW_src)
-            x_SW_src[phys_e] = get(macro_solution.x_SW_src, red_idx, 0.0)
+            x_SW_src[phys_e] = max(x_SW_src[phys_e], get(macro_solution.x_SW_src, red_idx, 0.0))
         end
         if hasproperty(macro_solution, :x_SW_dst)
-            x_SW_dst[phys_e] = get(macro_solution.x_SW_dst, red_idx, 0.0)
+            x_SW_dst[phys_e] = max(x_SW_dst[phys_e], get(macro_solution.x_SW_dst, red_idx, 0.0))
         end
         if hasproperty(macro_solution, :x_H) && red_idx <= length(macro_solution.x_H)
             x_H[phys_e] = max(x_H[phys_e], Float64(macro_solution.x_H[red_idx]))

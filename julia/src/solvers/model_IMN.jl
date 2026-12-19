@@ -51,7 +51,6 @@ function run_benders(
     K = length(scenarios)
     K > 0 || error("scenarios must be non-empty")
 
-    # Build persistent scenario subproblem pool once (warm-started across iterations)
     in_adj, out_adj = _build_adjacency(data)
     caches = [build_subproblem_cache(data, sc; in_adj = in_adj, out_adj = out_adj) for sc in scenarios]
 
@@ -93,13 +92,14 @@ function run_benders(
             break
         end
 
-        v_bat    = Dict{Int, Float64}(i => value(x_bat[i])    for i in ids_bat)
-        v_batE   = Dict{Int, Float64}(i => value(x_batE[i])   for i in ids_bat)
-        v_gen    = Dict{Int, Float64}(i => value(x_gen[i])    for i in ids_gen)
-        v_pv     = Dict{Int, Float64}(i => value(x_pv[i])     for i in ids_pv)
-        v_H      = isempty(ids_H) ? Float64[] : Float64.(value.(x_H))
-        v_SW_src = Dict{Int, Float64}(e => value(x_SW_src[e]) for e in ids_sw)
-        v_SW_dst = Dict{Int, Float64}(e => value(x_SW_dst[e]) for e in ids_sw)
+        # Clamp MIP solver tolerances (prevents -1e-9 artificial subproblem infeasibility)
+        v_bat    = Dict{Int, Float64}(i => max(0.0, value(x_bat[i]))  for i in ids_bat)
+        v_batE   = Dict{Int, Float64}(i => max(0.0, value(x_batE[i])) for i in ids_bat)
+        v_gen    = Dict{Int, Float64}(i => max(0.0, value(x_gen[i]))  for i in ids_gen)
+        v_pv     = Dict{Int, Float64}(i => max(0.0, value(x_pv[i]))   for i in ids_pv)
+        v_H      = isempty(ids_H) ? Float64[] : [round(clamp(value(x_H[e]), 0.0, 1.0)) for e in ids_H]
+        v_SW_src = Dict{Int, Float64}(e => round(clamp(value(x_SW_src[e]), 0.0, 1.0)) for e in ids_sw)
+        v_SW_dst = Dict{Int, Float64}(e => round(clamp(value(x_SW_dst[e]), 0.0, 1.0)) for e in ids_sw)
 
         total_obj = 0.0
         g_bat_kW  = Dict{Int, Float64}(i => 0.0 for i in ids_bat)

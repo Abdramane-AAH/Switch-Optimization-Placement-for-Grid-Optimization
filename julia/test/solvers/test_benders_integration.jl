@@ -4,20 +4,7 @@
     edges_df = load_edges(joinpath(data_dir, "edges.csv"))
     raw_scenarios = load_raw_scenarios(joinpath(data_dir, "scenarios.json"))
 
-    nodes = [SuperNode(
-        Int(row.node_id), [Int(row.node_id)], row.is_root == 1,
-        Float64(row.demand_kW), Float64(row.cost_Wi),
-        row.has_bat_candidate == 1, row.has_gen_candidate == 1,
-        row.has_pv_candidate == 1, Float64(row.max_pv_kW)
-    ) for row in eachrow(nodes_df)]
-
-    edges = [ReducedEdge(
-        Int(row.source), Int(row.target), Int(row.edge_id),
-        Float64(row.length_km), Float64(row.capacity),
-        row.has_switch_candidate == 1
-    ) for row in eachrow(edges_df)]
-
-    grid = GridData(nodes, edges)
+    grid = build_direct_grid_data(nodes_df, edges_df)
     sol = run_benders(grid, raw_scenarios; max_iter = 50, tol = 1e-4)
 
     @test sol.converged
@@ -25,7 +12,6 @@
     @test sol.LB <= sol.UB + 1e-4
     @test sol.UB >= -1e-6
 
-    # Verify total spend respects resilience budget
     spend = sum(grid.cost_bat_kW * sol.x_R_bat[i] + grid.cost_bat_kWh * sol.x_R_batE[i] for i in keys(sol.x_R_bat); init = 0.0) +
             sum(grid.cost_gen_kW * sol.x_R_gen[i] for i in keys(sol.x_R_gen); init = 0.0) +
             sum(grid.cost_switch * (sol.x_SW_src[e] + sol.x_SW_dst[e]) for e in keys(sol.x_SW_src); init = 0.0) +
@@ -43,7 +29,8 @@ end
     @test length(super_nodes) == 3
     @test length(reduced_edges) == 2
 
-    reduced_scenarios = project_scenarios(raw_scenarios, zones, mask)
+    internal_edges = extract_internal_edges(edges_df, zones)
+    reduced_scenarios = project_scenarios(raw_scenarios, zones, mask; internal_edges_per_zone = internal_edges)
     macro_data = GridData(super_nodes, reduced_edges; budget_R = 400_000.0)
     macro_sol = run_benders(macro_data, reduced_scenarios; max_iter = 40, tol = 1e-3)
 
@@ -53,7 +40,11 @@ end
     physical_plan = run_hierarchical_unzipping(macro_sol, super_nodes, nodes_df, edges_df, raw_scenarios)
     @test physical_plan isa Vector{Dict{String, Any}}
     for inv in physical_plan
-        @test inv["node_id"] in nodes_df.node_id
-        @test inv["capacity_kW"] > 0.0
+        if inv["type"] in ("Battery", "Generator")
+            @test inv["node_id"] in nodes_df.node_id
+            @test inv["capacity_kW"] > 0.0
+        else
+            @test inv["edge_id"] in edges_df.edge_id
+        end
     end
 end

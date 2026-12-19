@@ -53,6 +53,7 @@ function build_subproblem_cache(
     M_SUB = max(1e6, 10.0 * total_demand)
     e_status = Float64.(sc.edge_status)
     n_status = Float64.(sc.node_status)
+    z_fault  = hasproperty(sc, :zone_fault) ? Float64.(sc.zone_fault) : ones(Float64, N)
 
     @variable(model, 0.0 <= y[1:N] <= 1.0)
     @variable(model, 0.0 <= z_src[1:E] <= 1.0)
@@ -70,7 +71,6 @@ function build_subproblem_cache(
         sum(data.nodes[i].demand_kW * data.nodes[i].cost_Wi * (1.0 - v[i]) for i in 1:N; init = 0.0)
     )
 
-    # First-stage coupled constraints (RHS updated in-place across Benders iterations)
     c_switch_src    = Vector{ConstraintRef}(undef, E)
     c_switch_dst    = Vector{ConstraintRef}(undef, E)
     c_harden        = Vector{ConstraintRef}(undef, E)
@@ -105,6 +105,11 @@ function build_subproblem_cache(
 
     for i in 1:N
         ns = n_status[i]
+        # Unisolated internal line fault de-energizes the super-node and propagates via Eq. 10-11
+        if z_fault[i] < 0.5
+            @constraint(model, y[i] <= 0.0)
+        end
+
         @constraint(model, v[i] <= y[i] * ns)
         @constraint(model, g_sub[i] <= M_SUB * (data.nodes[i].is_root ? 1.0 : 0.0) * y[i] * ns)
 
@@ -139,20 +144,24 @@ function solve_subproblem!(
     E = length(cache.c_harden)
 
     for e in 1:E
-        set_normalized_rhs(cache.c_switch_src[e], get(x_SW_src_v, e, 0.0) - 1.0)
-        set_normalized_rhs(cache.c_switch_dst[e], get(x_SW_dst_v, e, 0.0) - 1.0)
+        sw_s = clamp(Float64(get(x_SW_src_v, e, 0.0)), 0.0, 1.0)
+        sw_d = clamp(Float64(get(x_SW_dst_v, e, 0.0)), 0.0, 1.0)
+        xh   = clamp(Float64(x_H_v[e]), 0.0, 1.0)
+
+        set_normalized_rhs(cache.c_switch_src[e], sw_s - 1.0)
+        set_normalized_rhs(cache.c_switch_dst[e], sw_d - 1.0)
         es = cache.edge_status[e]
-        line_avail = es + (1.0 - es) * x_H_v[e]
+        line_avail = es + (1.0 - es) * xh
         set_normalized_rhs(cache.c_harden[e], line_avail)
         set_normalized_rhs(cache.c_propagate_src[e], 1.0 + line_avail)
         set_normalized_rhs(cache.c_propagate_dst[e], 1.0 + line_avail)
     end
 
     for i in 1:N
-        set_normalized_rhs(cache.c_bat_kW[i],  get(x_bat_v,  i, 0.0))
-        set_normalized_rhs(cache.c_bat_kWh[i], get(x_batE_v, i, 0.0))
-        set_normalized_rhs(cache.c_gen[i],     get(x_gen_v,  i, 0.0))
-        set_normalized_rhs(cache.c_pv[i],      get(x_pv_v,   i, 0.0))
+        set_normalized_rhs(cache.c_bat_kW[i],  max(0.0, Float64(get(x_bat_v,  i, 0.0))))
+        set_normalized_rhs(cache.c_bat_kWh[i], max(0.0, Float64(get(x_batE_v, i, 0.0))))
+        set_normalized_rhs(cache.c_gen[i],     max(0.0, Float64(get(x_gen_v,  i, 0.0))))
+        set_normalized_rhs(cache.c_pv[i],      max(0.0, Float64(get(x_pv_v,   i, 0.0))))
     end
 
     optimize!(cache.model)

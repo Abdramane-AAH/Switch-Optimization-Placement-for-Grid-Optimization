@@ -1,7 +1,8 @@
 """
 Stage 0: Cross-Entropy meta-heuristic for selecting candidate switch cut edges
-prior to graph contraction. Supports optional fixed-cardinality contraction
-(`max_cuts`) to bound the reduced graph size to `<= max_cuts + 1` super-nodes.
+prior to graph contraction. Combines hierarchical balanced bisection seeding
+with bridge-criticality importance sampling and optional fixed-cardinality
+contraction (`max_cuts`).
 """
 
 function calculate_edge_scores!(nodes_df::DataFrame, edges_df::DataFrame)
@@ -37,6 +38,92 @@ function calculate_edge_scores!(nodes_df::DataFrame, edges_df::DataFrame)
 
     edges_df.score = scores
     return edges_df
+end
+
+"""
+Hierarchical balanced bisection heuristic: iteratively splits the largest /
+highest-exposure connected component along its most balanced cuttable edge,
+preventing oversized fragile clusters on large feeders (100-200+ buses).
+"""
+function balanced_tree_cuts(nodes_df::DataFrame, edges_df::DataFrame, max_cuts::Int)
+    N = nrow(nodes_df)
+    node_row = _node_row_map(nodes_df)
+    sw_flag  = _col(edges_df, :has_switch_candidate, :is_switch_candidate)
+
+    # Combine load criticality with structural size so zero-load chains are also split
+    raw_val = Float64.(nodes_df.demand_kW) .* Float64.(nodes_df.cost_Wi)
+    mean_val = max(1.0, sum(raw_val) / max(1, N))
+    node_w = raw_val .+ 0.25 * mean_val
+
+    g = SimpleGraph(N)
+    cand_pair_to_id = Dict{Tuple{Int, Int}, Int}()
+    for (idx, row) in enumerate(eachrow(edges_df))
+        u = node_row[Int(row.source)]
+        v = node_row[Int(row.target)]
+        add_edge!(g, u, v)
+        if sw_flag[idx] == 1
+            cand_pair_to_id[(min(u, v), max(u, v))] = Int(row.edge_id)
+        end
+    end
+
+    cuts = Int[]
+    used_pairs = Set{Tuple{Int, Int}}()
+
+    for _ in 1:max_cuts
+        comps = connected_components(g)
+        # Rank components by combined vulnerability (size * weight) to break up mega-clusters first
+        order = sortperm([length(c) * sum(node_w[v] for v in c) for c in comps]; rev = true)
+
+        best_pair = nothing
+        best_score = -1.0
+
+        for cid in order
+            comp = comps[cid]
+            length(comp) <= 1 && continue
+            comp_set = Set(comp)
+            comp_w = sum(node_w[v] for v in comp)
+
+            # BFS spanning tree inside component for O(|comp|) subtree weight computation
+            root = comp[1]
+            parent = Dict{Int, Int}(root => 0)
+            bfs_order = Int[root]
+            head = 1
+            while head <= length(bfs_order)
+                u = bfs_order[head]
+                head += 1
+                for nb in neighbors(g, u)
+                    if nb in comp_set && !haskey(parent, nb)
+                        parent[nb] = u
+                        push!(bfs_order, nb)
+                    end
+                end
+            end
+
+            sub_w = Dict{Int, Float64}(v => node_w[v] for v in bfs_order)
+            for idx in length(bfs_order):-1:2
+                v = bfs_order[idx]
+                p = parent[v]
+                sub_w[p] += sub_w[v]
+                pair = (min(p, v), max(p, v))
+                if haskey(cand_pair_to_id, pair) && !(pair in used_pairs)
+                    sc = min(sub_w[v], comp_w - sub_w[v])
+                    if sc > best_score
+                        best_score = sc
+                        best_pair = pair
+                    end
+                end
+            end
+
+            best_pair !== nothing && break
+        end
+
+        best_pair === nothing && break
+        rem_edge!(g, best_pair[1], best_pair[2])
+        push!(used_pairs, best_pair)
+        push!(cuts, cand_pair_to_id[best_pair])
+    end
+
+    return cuts
 end
 
 function evaluate_batch_parallel(
@@ -102,6 +189,16 @@ function run_cross_entropy(
         fill(0.5, num_candidates)
     end
 
+    balanced_seed = max_cuts !== nothing ? balanced_tree_cuts(nodes_df, scored_edges, min(max_cuts, num_candidates)) : Int[]
+    if !isempty(balanced_seed)
+        bset = Set(balanced_seed)
+        for (j, eid) in enumerate(candidate_edges.edge_id)
+            if Int(eid) in bset
+                p[j] = clamp(p[j] + 0.25, 0.05, 0.95)
+            end
+        end
+    end
+
     num_elites = max(1, round(Int, rho * k))
     best_config_ids = Int[]
     best_score = Inf
@@ -111,8 +208,9 @@ function run_cross_entropy(
         for i in 1:k
             if max_cuts !== nothing
                 m = min(max_cuts, num_candidates)
-                if i == 1 && g == 1
-                    # Always seed generation 1 with the deterministic top-m bridge-criticality edges
+                if g == 1 && i == 1 && !isempty(balanced_seed)
+                    samples[i] = copy(balanced_seed)
+                elseif g == 1 && i == 2
                     top_idx = sortperm(candidate_edges.score; rev = true)[1:m]
                     samples[i] = Int.(candidate_edges.edge_id[top_idx])
                 else
@@ -158,13 +256,10 @@ function run_cross_entropy(
     end
 
     final_super_nodes, final_reduced_edges, zones, mask = reduce_topology(nodes_df, scored_edges, best_config_ids)
-    final_scenarios = project_scenarios(raw_scenarios, zones, mask)
+    internal_edges = extract_internal_edges(scored_edges, zones)
+    final_scenarios = project_scenarios(raw_scenarios, zones, mask; internal_edges_per_zone = internal_edges)
     final_data = GridData(final_super_nodes, final_reduced_edges; budget_R = budget_R, budget_PV = budget_PV)
-    macro_solution = if solver === run_benders
-        solver(final_data, final_scenarios; max_iter = final_max_iter, tol = 1e-4)
-    else
-        solver(final_data, final_scenarios; max_iter = final_max_iter, tol = 1e-4)
-    end
+    macro_solution = solver(final_data, final_scenarios; max_iter = final_max_iter, tol = 1e-4)
 
     return best_config_ids, macro_solution, final_super_nodes
 end

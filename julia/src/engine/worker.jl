@@ -1,7 +1,7 @@
 """
 Isolated worker evaluation for a single candidate switch configuration.
-Contracts the graph, projects scenarios (CRN), and solves the reduced two-stage
-stochastic program via Benders decomposition.
+Contracts the graph, projects scenarios with internal-fault propagation (CRN),
+and solves the reduced two-stage stochastic program via Benders decomposition.
 """
 function evaluate_single_configuration(
     config::Vector{Int},
@@ -19,7 +19,12 @@ function evaluate_single_configuration(
 )
     super_nodes, reduced_edges, zones, valid_edges_mask = reducer(nodes_df, edges_df, config)
     data = GridData(super_nodes, reduced_edges; budget_R = budget_R, budget_PV = budget_PV)
-    scenarios = projector(raw_scenarios, zones, valid_edges_mask)
+    scenarios = if projector === project_scenarios
+        internal_edges = extract_internal_edges(edges_df, zones)
+        projector(raw_scenarios, zones, valid_edges_mask; internal_edges_per_zone = internal_edges)
+    else
+        projector(raw_scenarios, zones, valid_edges_mask)
+    end
     solution = if solver === run_benders
         solver(data, scenarios; max_iter = max_iter, tol = tol, time_limit = time_limit)
     else
